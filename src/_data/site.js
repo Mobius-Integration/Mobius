@@ -19,10 +19,8 @@ module.exports = {
   areas: ["Tampa", "St. Petersburg", "Clearwater"],
   responseTime: "one business day",
   callHours: "Evening and weekend calls available",
-  // Shown on the homepage under the prices intro. Set to "" once three founding clients sign.
-  foundingOffer: "We're taking on three founding clients at a reduced rate while we get started, and there's still room.",
-  // Founding-client offer on the pricing page. Matches the founding line in the prospector's drafts
-  // (workers/prospector/src/digest.js). Set to false, and FOUNDING_LINE to "", once three clients sign.
+  // Founding-client offer on the pricing page and in the homepage prices section. Matches the founding line in
+  // the prospector's drafts (workers/prospector/src/digest.js). Set to false, and FOUNDING_LINE to "", once three clients sign.
   foundingClients: true,
   founders: [
     { name: "Mario Barillas", role: "Founder & CEO" },

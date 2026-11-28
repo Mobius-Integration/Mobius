@@ -2833,7 +2833,8 @@ footer .brand-name{
   background:#FFF4C2;
   color:#1B1B3A;
   text-align:center;
-  font-weight:600
+  font-weight:600;
+  text-wrap:balance
 }
 
 .price-grid{
