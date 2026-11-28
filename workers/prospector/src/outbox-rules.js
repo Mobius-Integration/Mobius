@@ -181,7 +181,9 @@ export function followupBody({ n, kind, name, extra }) {
       : "Hi there,\n\nLast note on this one. If sending clients our way ever makes sense, my details are below.\n\nIf you'd rather not hear from me again, just reply STOP.";
   }
   if (n === 1) {
-    const more = extra ? ` One more thing from the same quick check: ${lcFirst(extra).replace(/[.\s]+$/, "")}.` : "";
+    // The raw HTTPS finding carries "(browsers mark it not secure)"; emails never quote that label.
+    const said = extra ? String(extra).replace(/\s*\([^)]*not secure[^)]*\)/i, "") : "";
+    const more = said ? ` One more thing from the same quick check: ${lcFirst(said).replace(/[.\s]+$/, "")}.` : "";
     return `Hi there,\n\nCircling back on my note about ${who}'s website, in case it got buried.${more}\n\nIf it would help, I can send the short write-up with screenshots. Just reply "yes" and I'll send it over.`;
   }
   return `Hi there,\n\nLast note from me. I know an inbox fills up fast, so I won't keep following up. If a second pair of eyes on ${who}'s website would help down the road, my details are below.\n\nIf you'd rather not hear from me again, just reply STOP.`;

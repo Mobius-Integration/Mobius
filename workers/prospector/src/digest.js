@@ -161,7 +161,8 @@ export function plainFinding(issue) {
   const s = String(issue || "");
   let m;
   if (/invalid certificate/i.test(s)) return "The secure (https) version of the site shows a browser security warning";
-  if (/Doesn't load over HTTPS/i.test(s)) return "The site doesn't use HTTPS, so browsers mark it “Not secure”";
+  // Emails never quote Chrome's "Not secure" label (Mario, 2026-11-28): it reads like a phishing alert.
+  if (/Doesn't load over HTTPS/i.test(s)) return "The site doesn't have https set up, so browsers show visitors a warning next to the address";
   if (/viewport/i.test(s)) return "The site isn't set up for phone screens, so it shows up tiny on a phone";
   if ((m = /^(\d+) of (\d+) images have no alt text/i.exec(s))) return `${m[1]} of the ${m[2]} images on the home page have no text description for people who use screen readers`;
   if ((m = /^At least (\d+) images have no alt text/i.exec(s))) return `At least ${m[1]} images on the home page have no text description for people who use screen readers`;
@@ -195,9 +196,9 @@ export function ownerAngle(issue, p) {
     subject: `A browser warning on ${possessive(name)} site`,
   };
   if (/Doesn't load over HTTPS/i.test(s)) return {
-    what: `When I open ${site}, Chrome puts a “Not secure” label right next to the address.`,
-    cost: "It's an easy fix, but that label makes some visitors back out before they ever call or book.",
-    subject: `“Not secure” on ${possessive(name)} site`,
+    what: `When I open ${site}, Chrome shows a warning right next to the address, because the site doesn't have https set up.`,
+    cost: "It's an easy fix, but that warning makes some visitors back out before they ever call or book.",
+    subject: `${possessive(name)} site in Chrome`,
   };
   if (/No online booking/i.test(s)) return {
     what: `I couldn't find a way to book online from the ${site} home page.`,
@@ -244,12 +245,13 @@ export function pitchAngle(issue, p) {
   if (/invalid certificate/i.test(s)) return {
     what: `Heads up: right now, anyone who opens ${site} gets a full-page browser security warning before your site even loads.`,
     cost: "Most people hit Back at that screen, so those are customers going straight to whoever's next on Google.",
-    subject: `Security warning on ${possessive(name)} site`,
+    subject: `Trouble opening ${possessive(name)} site`, // not "Security warning": alert-style subjects trip spam filters
   };
   if (/Doesn't load over HTTPS/i.test(s)) return {
-    what: `Heads up: Chrome is labeling ${site} "Not secure" for every visitor, right next to your name.`,
+    // No "Not secure" in the subject or body (2026-11-28): alert-style wording trips stricter spam filters.
+    what: `Heads up: ${site} doesn't have https set up, so Chrome shows every visitor a warning right next to your name.`,
     cost: "That's the first thing a new customer sees, and plenty of them leave before they call.",
-    subject: `"Not secure" warning on ${possessive(name)} site`,
+    subject: `${possessive(name)} site in Chrome`,
   };
   if (/No online booking/i.test(s)) return {
     what: `Right now there's no way to book with ${name} online.`,
