@@ -199,6 +199,8 @@ export async function handleOfficeControl(id,env){
 }
 async function retainSiteEvents(db, day) {
  const key = "site_events_retention_day";
+ // Cheap read first, so ticks after the day's run skip the write batch. The SQL guard below still covers overlapping ticks.
+ if ((await db.prepare("SELECT value FROM meta WHERE key=?").bind(key).first())?.value === day) return;
  const mark = db.prepare("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(key,day);
  try {
   await db.batch([
