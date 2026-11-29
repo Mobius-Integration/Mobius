@@ -1,9 +1,9 @@
 import { callAgent } from "./agent.js";
 import { botKey, discordConfig } from "./discord.js";
 
-const KINDS = new Set(["linkedin_post","email_draft","walkin_script","reply_template","subject_lines","design","other"]);
+const KINDS = new Set(["linkedin_post","email_draft","walkin_script","reply_template","subject_lines","opener","post_idea","design","other"]);
 export async function saveLibrary(env, {kind,title,body,source,sourceRef}) {
-  if (!KINDS.has(kind) || !["standup","builder"].includes(source)) throw new Error("Invalid piece.");
+  if (!KINDS.has(kind) || !["standup","builder","picks"].includes(source)) throw new Error("Invalid piece.");
   const r = await env.DB.prepare("INSERT INTO library(kind,title,body,source,source_ref) VALUES(?,?,?,?,?)").bind(kind,String(title||"Untitled").slice(0,120),String(body||"").slice(0,5000),source,String(sourceRef)).run();
   return Number(r.meta?.last_row_id);
 }

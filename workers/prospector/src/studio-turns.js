@@ -21,17 +21,18 @@ export async function claimStudioCall(env) {
 }
 export async function nextStudioTurn(env) {
   await markPcSeen(env);
-  const row = await env.DB.prepare("SELECT id,input,deep,kind,run_id,role,step,prompt,schema_json FROM studio_turns WHERE state='pending' ORDER BY id LIMIT 1").first();
+  const row = await env.DB.prepare("SELECT id,input,deep,kind,run_id,role,step,prompt,schema_json FROM studio_turns WHERE state='pending' AND (kind<>'picks' OR EXISTS (SELECT 1 FROM meta WHERE key='morning_card' AND value='1')) ORDER BY id LIMIT 1").first();
   if (!row) return null;
   const claim = await env.DB.prepare("UPDATE studio_turns SET state='claimed',claimed_at=datetime('now') WHERE id=? AND state='pending'").bind(row.id).run();
   if (!Number(claim.meta?.changes || 0)) return null;
   if (!(await claimStudioCall(env))) {
     if(row.kind==="office") await cloudOfficeFallback(env,{...row,state:"claimed"},"Codex reached today's Studio call cap; Cloudflare answered instead.");
-    else await cloudFallback(env,{...row,state:"claimed"},"Codex reached today's Studio call cap; Cloudflare answered instead.");
+    else if (row.kind !== "picks") await cloudFallback(env,{...row,state:"claimed"},"Codex reached today's Studio call cap; Cloudflare answered instead.");
     await env.DB.prepare("UPDATE studio_turns SET state='fallback',done_at=datetime('now'),note='Daily call cap' WHERE id=? AND state='claimed'").bind(row.id).run();
     return null;
   }
   if(row.kind==="office")return {id:row.id,kind:"office",run_id:row.run_id,role:row.role,step:row.step,prompt:row.prompt,schema:JSON.parse(row.schema_json||"{}"),input:row.input||""};
+  if (row.kind === "picks") return { id: row.id, kind: row.kind, prompt: row.prompt, schema: JSON.parse(row.schema_json), input: row.input || "", deep: !!row.deep };
   const hist = await env.DB.prepare("SELECT author,content FROM studio_messages WHERE author NOT LIKE 'usage:%' AND author NOT LIKE 'texture:%' AND author NOT LIKE 'texturemsg:%' ORDER BY seq DESC LIMIT 30").all();
   const cfgRow = await env.DB.prepare("SELECT value FROM meta WHERE key='discord'").first(); let cfg={}; try { cfg=JSON.parse(cfgRow?.value||"{}"); } catch {}
   const history=(hist.results||[]).reverse(); if(history.at(-1)?.content===row.input)history.pop();
@@ -51,6 +52,10 @@ async function cloudFallback(env, row, note) {
 }
 export async function doneStudioTurn(env, id, raw) {
   const office=await env.DB.prepare("SELECT id,kind,run_id,role,step FROM studio_turns WHERE id=?").bind(Number(id)).first();
+  if (office?.kind === "picks") {
+    const { savePicksResult } = await import("./picks.js");
+    return savePicksResult(env, office, raw);
+  }
   if(office?.kind==="office"){
     const {officeTurnResult}=await import("./office.js");const ok=await officeTurnResult(env,office,raw,false);
     if(ok)await env.DB.prepare("UPDATE studio_turns SET state='done',done_at=datetime('now') WHERE id=? AND state='claimed'").bind(id).run();return ok;
@@ -70,6 +75,10 @@ export async function failStudioTurn(env,id,reason="PC brain unavailable") {
   const row=await env.DB.prepare("SELECT id,input,state,source_seq FROM studio_turns WHERE id=?").bind(Number(id)).first();
   if (!row || !["claimed","pending"].includes(row.state)) return false;
   const full=await env.DB.prepare("SELECT id,input,state,kind,run_id,role,step,prompt,schema_json,source_seq FROM studio_turns WHERE id=?").bind(Number(id)).first();
+  if (full?.kind === "picks") {
+    const result = await env.DB.prepare("UPDATE studio_turns SET state='failed',done_at=datetime('now'),note=? WHERE id=? AND state IN ('claimed','pending')").bind(String(reason).slice(0, 250), id).run();
+    return Number(result.meta?.changes || 0) > 0;
+  }
   if(full?.kind==="office"){
     await env.DB.prepare("UPDATE studio_turns SET state='claimed' WHERE id=? AND state='pending'").bind(id).run();
     await cloudOfficeFallback(env,full,reason);
@@ -79,7 +88,7 @@ export async function failStudioTurn(env,id,reason="PC brain unavailable") {
   await env.DB.prepare("UPDATE studio_turns SET state='fallback',done_at=datetime('now'),note=? WHERE id=? AND state IN ('claimed','pending')").bind(String(reason).slice(0,250),id).run(); return true;
 }
 export async function fallbackStudioTurns(env) {
-  const rows=await env.DB.prepare("SELECT id,input,state,kind,run_id,role,step,prompt,schema_json,source_seq FROM studio_turns WHERE state IN ('pending','claimed') AND created_at < datetime('now','-4 minutes')").all();
+  const rows=await env.DB.prepare("SELECT id,input,state,kind,run_id,role,step,prompt,schema_json,source_seq FROM studio_turns WHERE state IN ('pending','claimed') AND created_at < datetime('now','-4 minutes') AND (kind<>'picks' OR EXISTS (SELECT 1 FROM meta WHERE key='morning_card' AND value='1'))").all();
   for (const row of rows.results||[]) { try { await failStudioTurn(env,row.id,"Turn exceeded four minutes"); } catch (e) { console.error("prospector: Studio fallback failed:",e?.message||"unknown error"); } }
 }
 async function cloudOfficeFallback(env,row,reason){

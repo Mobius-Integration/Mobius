@@ -42,6 +42,10 @@ export default {
     if (controller.cron === CRON_STUDIO) {
       try { const [{ pollStudio }, { fallbackStudioTurns }, {pollOffice}] = await Promise.all([import("./studio.js"), import("./studio-turns.js"),import("./office.js")]); await fallbackStudioTurns(env); if(env.STUDIO_ENABLED!=="false") {const task = pollStudio(env); if (ctx?.waitUntil) ctx.waitUntil(task); else await task;} await pollOffice(env); }
       catch (e) { console.error("prospector: minute poll failed:", e?.message || "unknown error"); }
+      try {
+        const { maybeMorning } = await import("./picks.js");
+        await maybeMorning(env, new Date(controller.scheduledTime ?? Date.now()));
+      } catch (e) { console.error("prospector: morning card failed:", e?.message || "unknown error"); }
       return;
     }
     const kind = { [CRON_HARVEST]: "harvest", [CRON_CHECK]: "check", [CRON_DIGEST]: "digest" }[controller.cron];

@@ -59,6 +59,13 @@ export async function handleDiscord(request, env, ctx) {
   const cfg = await discordConfig(env);
   if (!Array.isArray(cfg.admins) || !cfg.admins.includes(String(body.member?.user?.id || body.user?.id || ""))) return json(200, { type: 4, data: { content: "Not allowed.", flags: 64 } });
   const id = String(body.data?.custom_id || "");
+  if (/^pick:(keep|more|none):/.test(id)) {
+    const task = import("./picks.js").then(({ handlePickInteraction }) => handlePickInteraction(body, env))
+      .catch((e) => console.error("prospector: pick action failed:", e?.message || "unknown error"));
+    if (ctx?.waitUntil) ctx.waitUntil(task);
+    else await task;
+    return json(200, { type: 6 });
+  }
   if (id.startsWith("studio:") && env.STUDIO_ENABLED === "false") return json(200, { type: 4, data: { content: "Studio is paused right now.", flags: 64 } });
   if (id.startsWith("studio:")) {
     const { handleStudioInteraction } = await import("./studio.js");
