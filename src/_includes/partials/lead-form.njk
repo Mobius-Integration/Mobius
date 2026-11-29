@@ -52,12 +52,11 @@
     </div>
 
     <div>
-      <label class="field-label" for="{{ fp }}-interest">What do you need help with? (optional)</label>
+      {% if fp == "free-checkup" %}<label class="field-label" for="{{ fp }}-interest">What do you need help with?</label>{% else %}<label class="field-label" for="{{ fp }}-interest">What do you need help with? (optional)</label>{% endif %}
       <select class="field-input" id="{{ fp }}-interest" name="interest">
-        <option value="not-sure" selected>Not sure yet</option>
-        {% for p in packages.all %}
-        <option value="{{ p.id }}">{{ p.name }}</option>
-        {% endfor %}
+        {% if fp == "free-checkup" %}
+        <option value="Not sure yet" selected>Not sure yet</option><option value="Replies and follow-ups">Replies and follow-ups</option><option value="Booking and reminders">Booking and reminders</option><option value="Connecting my tools">Connecting my tools</option><option value="Reviews">Reviews</option><option value="Website">Website</option><option value="Something else">Something else</option>
+        {% else %}<option value="not-sure" selected>Not sure yet</option>{% for p in packages.all %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}{% endif %}
       </select>
     </div>
 
@@ -68,8 +67,8 @@
     </div>
 
     <div>
-      <label class="field-label" for="{{ fp }}-message">{% if fp == "free-checkup" %}Anything you'd like us to look at? (optional){% else %}Message (optional){% endif %}</label>
-      <textarea class="field-input" id="{{ fp }}-message" name="message" rows="5" maxlength="5000"></textarea>
+      <label class="field-label" for="{{ fp }}-message">{% if fp == "free-checkup" %}Anything that eats your week? (optional){% else %}Message (optional){% endif %}</label>
+      <textarea class="field-input" id="{{ fp }}-message" name="message" rows="5" maxlength="5000"{% if fp == "free-checkup" %} placeholder="For example, copying new inquiries into a spreadsheet"{% endif %}></textarea>
     </div>
 
     <input type="hidden" name="source" value="{{ fp }}">

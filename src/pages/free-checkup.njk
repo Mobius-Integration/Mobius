@@ -6,10 +6,13 @@ description: Tell us what eats your week and which tools you use. Get free, prac
 ---
 
 <section class="hero-local px-4 pb-8 pt-12 md:pb-10 md:pt-16">
-  <div class="wrap">
+  <div class="wrap page-hero-grid">
+  <div>
     <p class="eyebrow">Free. No charge. No pressure.</p>
     <h1 class="h-display mt-4 max-w-3xl">Your free quick-wins plan</h1>
     <p class="lede mt-5 max-w-2xl">Tell us what eats your week. You'll hear back within one business day.</p>
+  </div>
+  {% set pageHeroStickers = ["Replies in a minute", "Reminders send themselves", "Nothing typed twice"] %}{% include "partials/page-hero-art.njk" %}
   </div>
 </section>
 

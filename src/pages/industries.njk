@@ -6,21 +6,23 @@ description: "See practical quick wins for Tampa Bay restaurants, medical office
 ---
 
 <section class="section">
-  <div class="wrap">
+  <div class="wrap page-hero-grid">
+    <div>
     <p class="eyebrow mb-4">By industry</p>
     <h1 class="h-section mb-4 md:text-5xl">Quick wins by industry</h1>
     <p class="lede max-w-2xl">Pick your kind of business and see what could run on its own.</p>
-    <p class="mt-4 max-w-2xl text-gray-700">We work with local businesses across {{ site.region }}, including {% for area in site.areas %}{{ area }}{% if not loop.last %}{% if loop.index == site.areas.length - 1 %} and {% else %}, {% endif %}{% endif %}{% endfor %}. Each has different routine tasks and familiar tools. These are examples of useful first steps, not promised results.</p>
+    <p class="mt-4 max-w-2xl text-gray-700">We work with local businesses across {{ site.region }}, including {% for area in site.areas %}{{ area }}{% if not loop.last %}{% if loop.index == site.areas.length - 1 %} and {% else %}, {% endif %}{% endif %}{% endfor %}. Each has different routine tasks and familiar tools.</p>
+    </div>
+    {% set pageHeroStickers = ["Replies in a minute", "Reminders send themselves", "Reviews on autopilot"] %}{% include "partials/page-hero-art.njk" %}
   </div>
 </section>
 
 <section class="section pt-0 md:pt-0" aria-label="Quick wins by industry">
   <div class="wrap">
-    <h2 class="h-section mb-4">Quick wins by industry</h2>
-    <p class="mb-4 text-gray-700">These are examples of useful first steps, not promised results.</p>
     {% set industryCtaHref = "/free-checkup/" %}
     {% set industryCtaLabel = "Get my free suggestions" %}
     {% include "partials/industry-picker.njk" %}
+    <p class="mt-4 text-gray-700">These are examples of useful first steps, not promised results.</p>
   </div>
 </section>
 

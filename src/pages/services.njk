@@ -8,10 +8,13 @@ description: "Busywork that runs on its own, tools that talk to each other, and 
 {# Services come from src/_data/services.js; related package names and prices from src/_data/packages.js. #}
 
 <section class="section">
-  <div class="wrap">
+  <div class="wrap page-hero-grid">
+    <div>
     <p class="eyebrow mb-4">Services</p>
     <h1 class="h-section mb-4 md:text-5xl">What we set up</h1>
     <p class="lede max-w-2xl">Busywork that runs on its own, tools that talk to each other, and websites when you need one.</p>
+    </div>
+    {% set pageHeroStickers = ["Replies in a minute", "Nothing typed twice", "Your tools, talking"] %}{% include "partials/page-hero-art.njk" %}
   </div>
 </section>
 
@@ -62,12 +65,7 @@ description: "Busywork that runs on its own, tools that talk to each other, and 
   </div>
 </section>
 
-<section class="section" aria-labelledby="start-heading">
-  <div class="wrap-narrow">
-    <h2 id="start-heading" class="h-section mb-4">A simple way to get started</h2>
-    <p class="text-lg text-gray-700">Start with a free look at how work moves through your business. We'll suggest a practical fix, agree on a written price, then build the change you choose. Monthly plans are month-to-month.</p>
-  </div>
-</section>
+
 
 <section class="section">
   <div class="wrap-narrow">
