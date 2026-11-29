@@ -75,7 +75,7 @@ async function testTallies(db) {
 async function pickPrompt(db, step) {
   const [tests, keeps] = await Promise.all([
     testTallies(db),
-    db.prepare("SELECT p.kind,p.text FROM library l JOIN picks p ON l.source_ref=CAST(p.id AS TEXT) WHERE l.source='picks' AND p.state='kept' ORDER BY l.id DESC LIMIT 10").all(),
+    db.prepare("SELECT kind,text FROM picks WHERE state='kept' ORDER BY id DESC LIMIT 10").all(),
   ]);
   return [
     "Never invent clients, results, numbers, reviews, testimonials or guarantees.",
@@ -171,7 +171,7 @@ async function postOnce(env, key, payload) {
     ON CONFLICT(key) DO UPDATE SET value=excluded.value
     WHERE meta.value LIKE 'posting:%' AND meta.value < ?`).bind(key, claim, cutoff).run();
   if (!changes(result)) return false;
-  const message = await discordSend(env, "hq", payload);
+  const message = await discordSend(env, "hq", { ...payload, enforce_nonce: true });
   if (message?.id) {
     await db.prepare("UPDATE meta SET value=? WHERE key=? AND value=?").bind(`sent:${message.id}`, key, claim).run();
     return message.id;
@@ -221,6 +221,7 @@ async function postBatch(env, ymd, id) {
   const message = await postOnce(env, key, {
     content: pickContent(rows),
     components: pickComponents(rows, ymd),
+    nonce: `pb${id}`,
   });
   if (message && !rows[0].dismissed && (await batchRows(env.DB, id))[0]?.dismissed) {
     const channel = (await discordConfig(env)).channels?.hq;
@@ -231,13 +232,27 @@ async function postBatch(env, ymd, id) {
 export async function maybeMorning(env, now = new Date()) {
   if (!await enabled(env)) return;
   const { ymd, h } = etParts(now);
-  if (!isSendDay(ymd)) return;
-  if (h >= 2 && h < 17) await queueDaily(env, ymd);
-  if (h < 8 || !(await discordConfig(env)).channels?.hq) return;
-  const key = cardKey(ymd);
-  if (!posted(await meta(env.DB, key)) && !await postOnce(env, key, { content: await cardContent(env, ymd) })) return;
-  const batches = await env.DB.prepare("SELECT id FROM studio_turns WHERE kind='picks' AND role=? AND state='done' ORDER BY id").bind(ymd).all();
-  for (const { id } of batches.results) await postBatch(env, ymd, id);
+  const sendDay = isSendDay(ymd);
+  if (sendDay && h >= 2 && h < 17) await queueDaily(env, ymd);
+  if (!(await discordConfig(env)).channels?.hq) return;
+  const db = env.DB;
+  if (sendDay && h >= 8) {
+    const key = cardKey(ymd);
+    const cardPosted = posted(await meta(db, key)) || await postOnce(env, key, {
+      content: await cardContent(env, ymd),
+      nonce: `mc${ymd.replaceAll("-", "")}`,
+    });
+    if (cardPosted) {
+      const batches = await db.prepare("SELECT id FROM studio_turns WHERE kind='picks' AND role=? AND state='done' ORDER BY id").bind(ymd).all();
+      for (const { id } of batches.results) await postBatch(env, ymd, id);
+    }
+  }
+  const missed = await db.prepare(`SELECT t.id,t.role FROM studio_turns t
+    JOIN meta card ON card.key='morning_card_' || t.role AND card.value GLOB 'sent:*'
+    LEFT JOIN meta batch ON batch.key='picks_posted_' || t.id AND batch.value GLOB 'sent:*'
+    WHERE t.kind='picks' AND t.state='done' AND t.role>=? AND t.role<? AND batch.key IS NULL
+    ORDER BY t.role,t.id`).bind(addDays(ymd, -3), ymd).all();
+  for (const { id, role } of missed.results) await postBatch(env, role, id);
 }
 
 function parseOptions(raw) {
@@ -258,7 +273,10 @@ function parseOptions(raw) {
 export async function savePicksResult(env, turn, raw) {
   if (!await enabled(env)) return false;
   const options = parseOptions(raw);
-  if (!options) return failStudioTurn(env, turn.id, "Codex returned invalid picks JSON");
+  if (!options) {
+    await failStudioTurn(env, turn.id, "Codex returned invalid picks JSON");
+    return false;
+  }
   const db = env.DB;
   const results = await db.batch([
     ...options.map(({ kind, text, why }, i) => db.prepare(`INSERT INTO picks (ymd,batch,n,kind,text,why)
@@ -289,8 +307,9 @@ async function refreshButtons(env, channel, message, ymd, batch) {
   const read = async () => pickComponents(await batchRows(env.DB, batch), ymd);
   let components = await read();
   // Another tap may have committed while Discord was processing this edit.
-  while (true) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
     await discordApi(env, path, "PATCH", { components });
+    if (attempt === 3) return;
     const current = await read();
     if (JSON.stringify(components) === JSON.stringify(current)) return;
     components = current;
@@ -304,12 +323,7 @@ export async function handlePickInteraction(body, env) {
   if (action === "keep" && /^\d+$/.test(key)) {
     const pick = await db.prepare("SELECT batch,ymd FROM picks WHERE id=?").bind(Number(key)).first();
     if (!pick || !body.channel_id || !body.message?.id) return;
-    await db.batch([
-      db.prepare(`INSERT INTO library (kind,title,body,source,source_ref,state)
-        SELECT CASE kind WHEN 'subject_line' THEN 'subject_lines' ELSE kind END,
-          substr(text,1,120),text,'picks',CAST(id AS TEXT),'ready' FROM picks WHERE id=? AND state='pending'`).bind(Number(key)),
-      db.prepare("UPDATE picks SET state='kept' WHERE id=? AND state='pending'").bind(Number(key)),
-    ]);
+    await db.prepare("UPDATE picks SET state='kept' WHERE id=? AND state='pending'").bind(Number(key)).run();
     await refreshButtons(env, body.channel_id, body.message.id, pick.ymd, pick.batch);
   } else if (/^\d{4}-\d{2}-\d{2}$/.test(key)) {
     if (action === "more") {

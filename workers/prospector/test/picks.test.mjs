@@ -3,7 +3,6 @@ import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { handleDiscord } from "../src/discord.js";
-import { saveLibrary } from "../src/library.js";
 import { maybeMorning } from "../src/picks.js";
 import { doneStudioTurn, fallbackStudioTurns, nextStudioTurn } from "../src/studio-turns.js";
 
@@ -209,19 +208,80 @@ test("the card posts once while offline and late Codex results post as soon as s
   assert.equal(calls.length, 2);
 });
 
-test("failure, timeout and daily call cap stay out of Brand Studio and Cloudflare AI", async (t) => {
+test("retries after lost delivery writes send the same Discord nonces and record the existing messages", async (t) => {
+  const { env, sqlite, calls, enable, wake } = fixture(t);
+  enable();
+  wake();
+  await maybeMorning(env, overnight);
+  const turn = await nextStudioTurn(env);
+  assert.equal(await doneStudioTurn(env, turn.id, { options: [option("opener")] }), true);
+  sqlite.exec(`
+    CREATE TRIGGER lose_delivery BEFORE UPDATE ON meta
+    WHEN NEW.value GLOB 'sent:*' BEGIN SELECT RAISE(IGNORE); END;
+  `);
+  const fetch = globalThis.fetch;
+  const messages = new Map();
+  globalThis.fetch = async (url, request) => {
+    const response = await fetch(url, request);
+    const { nonce, enforce_nonce } = JSON.parse(request.body);
+    assert.ok(nonce?.length <= 25);
+    assert.equal(enforce_nonce, true);
+    if (!messages.has(nonce)) messages.set(nonce, await response.json());
+    return Response.json(messages.get(nonce));
+  };
+  await maybeMorning(env, morning);
+  sqlite.exec(`
+    DROP TRIGGER lose_delivery;
+    UPDATE meta SET value='posting:1000000000000' WHERE value GLOB 'posting:*';
+  `);
+  await maybeMorning(env, morning);
+  assert.deepEqual(calls.map(({ nonce }) => nonce), ["mc20261130", `pb${turn.id}`, "mc20261130", `pb${turn.id}`]);
+  const delivery = sqlite.prepare("SELECT value FROM meta WHERE key=?");
+  assert.equal(delivery.get("morning_card_" + ymd).value, "sent:1");
+  assert.equal(delivery.get("picks_posted_" + turn.id).value, "sent:2");
+});
+
+test("after today's card, retries undelivered done batches from the prior three Eastern dates", async (t) => {
+  const { env, sqlite, calls, enable, setMeta } = fixture(t);
+  enable();
+  const addTurn = sqlite.prepare("INSERT INTO studio_turns (input,kind,role,state) VALUES ('','picks',?,?)");
+  const addPick = sqlite.prepare("INSERT INTO picks (ymd,batch,n,kind,text) VALUES (?,?,1,'opener',?)");
+  const seed = (date, text, card, state = "done") => {
+    const batch = addTurn.run(date, state).lastInsertRowid;
+    addPick.run(date, batch, text);
+    setMeta("morning_card_" + date, card);
+    return batch;
+  };
+  const yesterday = seed(ymd, "yesterday's pick", "sent:100");
+  const thirdDay = seed("2026-11-28", "third day's pick", "sent:101");
+  seed("2026-11-27", "too old", "sent:102");
+  seed("2026-11-29", "card still pending", "posting:1000000000000");
+  const delivered = seed(ymd, "already sent", "sent:100");
+  setMeta("picks_posted_" + delivered, "sent:103");
+  seed(ymd, "unfinished", "sent:100", "claimed");
+
+  const nextMorning = new Date("2026-12-01T13:00:00Z");
+  await maybeMorning(env, nextMorning);
+  await maybeMorning(env, nextMorning);
+  assert.deepEqual(calls.map(({ nonce }) => nonce), ["mc20261201", `pb${thirdDay}`, `pb${yesterday}`]);
+  assert.match(calls[2].content, /yesterday's pick/);
+  assert.ok(ids(calls[2]).includes("pick:more:" + ymd));
+});
+
+test("invalid JSON returns false and failed, timed out and capped picks fall back without using AI or Brand Studio", async (t) => {
   const { env, sqlite, calls, enable, wake } = fixture(t);
   env.AI = { run: () => assert.fail("picks must never use Cloudflare AI") };
   enable();
   wake();
   await maybeMorning(env, overnight);
   const turn = await nextStudioTurn(env);
-  await doneStudioTurn(env, turn.id, "invalid JSON");
+  assert.equal(await doneStudioTurn(env, turn.id, "invalid JSON"), false);
   const state = sqlite.prepare("SELECT state,note FROM studio_turns WHERE id=?");
-  assert.deepEqual({ ...state.get(turn.id) }, { state: "failed", note: "Codex returned invalid picks JSON" });
+  assert.deepEqual({ ...state.get(turn.id) }, { state: "fallback", note: "Codex returned invalid picks JSON" });
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM picks").get().n, 0);
   sqlite.exec("INSERT INTO studio_turns (input,kind,created_at) VALUES ('','picks',datetime('now','-5 minutes'))");
   await fallbackStudioTurns(env);
-  assert.deepEqual({ ...state.get(2) }, { state: "failed", note: "Turn exceeded four minutes" });
+  assert.deepEqual({ ...state.get(2) }, { state: "fallback", note: "Turn exceeded four minutes" });
   env.STUDIO_MAX_CALLS_PER_DAY = "0";
   sqlite.prepare("INSERT INTO studio_turns (input,kind,role) VALUES ('','picks',?)").run(ymd);
   assert.equal(await nextStudioTurn(env), null);
@@ -231,8 +291,8 @@ test("failure, timeout and daily call cap stay out of Brand Studio and Cloudflar
   assert.match(calls[0].content, /No picks yet: Daily call cap/);
 });
 
-test("Keep is admin-only, atomically saves ready library entries once, and leaves the other buttons", async (t) => {
-  const { env, sqlite, calls, enable, wake } = fixture(t);
+test("Keep is admin-only, writes only to picks, and leaves the other buttons", async (t) => {
+  const { env, sqlite, calls, queries, enable, wake } = fixture(t);
   enable();
   wake();
   await maybeMorning(env, morning);
@@ -247,11 +307,30 @@ test("Keep is admin-only, atomically saves ready library entries once, and leave
   await click(env, "pick:keep:1");
   await click(env, "pick:keep:2");
   await click(env, "pick:keep:3");
-  const saved = sqlite.prepare("SELECT kind,body,source,state,source_ref FROM library ORDER BY id").all().map((row) => ({ ...row }));
-  assert.deepEqual(saved, ["subject_lines", "opener", "post_idea"].map((kind, i) => ({
-    kind, body: "a quick question", source: "picks", state: "ready", source_ref: String(i + 1),
-  })));
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM library").get().n, 0);
+  assert.ok(queries.every((sql) => !/\blibrary\b/i.test(sql)));
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM picks WHERE state='kept'").get().n, 3);
+});
+
+test("Keep caps the refresh at three PATCH attempts when pick states keep changing", async (t) => {
+  const { env, sqlite, calls, enable, wake } = fixture(t);
+  enable();
+  wake();
+  await maybeMorning(env, morning);
+  const turn = await nextStudioTurn(env);
+  await doneStudioTurn(env, turn.id, { options: [option("opener"), option("subject_line")] });
+  const fetch = globalThis.fetch;
+  let attempts = 0;
+  globalThis.fetch = async (url, request) => {
+    if (request.method === "PATCH" && ++attempts <= 3) {
+      const state = attempts % 2 ? "kept" : "pending";
+      sqlite.prepare("UPDATE picks SET state=? WHERE id=2").run(state);
+    }
+    return fetch(url, request);
+  };
+  await click(env, "pick:keep:1");
+  assert.equal(attempts, 3);
+  assert.deepEqual(calls.slice(2).map((call) => call.components[0].components[1].label), ["Keep 2", "Kept 2", "Keep 2"]);
 });
 
 test("More reports an offline PC, includes kept examples, and limits concurrent requests to two", async (t) => {
@@ -293,12 +372,12 @@ test("None drops pending picks across batches on the date and removes their Keep
   assert.deepEqual(calls.slice(-2).map((call) => call.url.split("/").at(-1)), ["2", "4"]);
   for (const call of calls.slice(-2)) assert.deepEqual(ids(call), ["pick:more:" + ymd, "pick:none:" + ymd]);
   await click(env, "pick:keep:2");
-  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM library").get().n, 1);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM library").get().n, 0);
   assert.deepEqual(ids(calls.at(-1)), ["pick:more:" + ymd, "pick:none:" + ymd]);
 });
 
-test("0016 preserves legacy rows and AUTOINCREMENT ids while permitting picks library items and failed turns", async (t) => {
-  const { env, sqlite, migrate } = fixture(t, { beforeMigration: true });
+test("0016 creates only picks and its indexes, leaving legacy schema, rows and sequences untouched", async (t) => {
+  const { sqlite, migrate } = fixture(t, { beforeMigration: true });
   sqlite.exec(`
     INSERT INTO library (id,kind,title,body,source,source_ref,state,used_at)
       VALUES (7,'design','Art','Body','builder','4','used','2026-01-01'), (10,'design','Art','Body','builder','5','used',NULL);
@@ -306,9 +385,20 @@ test("0016 preserves legacy rows and AUTOINCREMENT ids while permitting picks li
     INSERT INTO studio_turns (id,input,kind,prompt,source_seq) VALUES (5,'keep','office','work',2),(9,'delete','studio',NULL,0);
     DELETE FROM studio_turns WHERE id=9;
   `);
+  const schema = () => sqlite.prepare("SELECT * FROM sqlite_schema ORDER BY name").all();
+  const legacy = schema();
+  const sequences = () => sqlite.prepare("SELECT * FROM sqlite_sequence ORDER BY name").all();
+  const before = sequences();
   migrate("0016_picks.sql");
+  const added = schema().filter((row) => row.tbl_name === "picks");
+  assert.deepEqual(added.map(({ name, type }) => [name, type]), [
+    ["picks", "table"], ["picks_ymd", "index"], ["sqlite_autoindex_picks_1", "index"],
+  ]);
+  assert.deepEqual(schema().filter((row) => row.tbl_name !== "picks"), legacy);
+  assert.deepEqual(sequences(), before);
   assert.deepEqual({ ...sqlite.prepare("SELECT id,state,used_at FROM library").get() }, { id: 7, state: "used", used_at: "2026-01-01" });
   assert.deepEqual({ ...sqlite.prepare("SELECT id,kind,prompt,source_seq FROM studio_turns").get() }, { id: 5, kind: "office", prompt: "work", source_seq: 2 });
-  assert.equal(await saveLibrary(env, { kind: "post_idea", title: "New", body: "Draft", source: "picks", sourceRef: "1" }), 11);
-  assert.equal(sqlite.prepare("INSERT INTO studio_turns (input,kind,state) VALUES ('','picks','failed')").run().lastInsertRowid, 10);
+  const add = sqlite.prepare("INSERT INTO picks (ymd,batch,n,kind,text) VALUES (?,5,1,'opener','hello')");
+  add.run(ymd);
+  assert.throws(() => add.run(ymd), /UNIQUE constraint failed: picks.batch, picks.n/);
 });

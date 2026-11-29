@@ -157,7 +157,7 @@ export async function handleDiscord(request, env, ctx) {
   return json(200, { type: 6 });
 }
 
-export async function discordSend(env, channelKey, { content, embeds, components } = {}) {
+export async function discordSend(env, channelKey, { content, embeds, components, nonce, enforce_nonce } = {}) {
   if (!configured(env)) return null;
   try {
     const key = await botKey(env);
@@ -165,7 +165,7 @@ export async function discordSend(env, channelKey, { content, embeds, components
     const cfg = await discordConfig(env);
     const channel_id = cfg.channels?.[channelKey];
     if (!channel_id) return null;
-    const send = () => fetch(`${API}/channels/${channel_id}/messages`, { method: "POST", headers: { Authorization: `Bot ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ content, embeds, components, allowed_mentions: { parse: [] } }) });
+    const send = () => fetch(`${API}/channels/${channel_id}/messages`, { method: "POST", headers: { Authorization: `Bot ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ content, embeds, components, nonce, enforce_nonce, allowed_mentions: { parse: [] } }) });
     let res = await send();
     if (res.status === 429) {
       let wait = 0; try { wait = Math.min(30000, Math.max(0, Number((await res.json()).retry_after) * 1000)); } catch {}

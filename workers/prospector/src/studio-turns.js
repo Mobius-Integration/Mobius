@@ -76,7 +76,7 @@ export async function failStudioTurn(env,id,reason="PC brain unavailable") {
   if (!row || !["claimed","pending"].includes(row.state)) return false;
   const full=await env.DB.prepare("SELECT id,input,state,kind,run_id,role,step,prompt,schema_json,source_seq FROM studio_turns WHERE id=?").bind(Number(id)).first();
   if (full?.kind === "picks") {
-    const result = await env.DB.prepare("UPDATE studio_turns SET state='failed',done_at=datetime('now'),note=? WHERE id=? AND state IN ('claimed','pending')").bind(String(reason).slice(0, 250), id).run();
+    const result = await env.DB.prepare("UPDATE studio_turns SET state='fallback',done_at=datetime('now'),note=? WHERE id=? AND state IN ('claimed','pending')").bind(String(reason).slice(0, 250), id).run();
     return Number(result.meta?.changes || 0) > 0;
   }
   if(full?.kind==="office"){
