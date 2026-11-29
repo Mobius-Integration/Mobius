@@ -39,10 +39,10 @@
 
     {% if showSiteUrl !== false %}
     <div>
-      <label class="field-label" for="{{ fp }}-site-url">Your website{% if fp == "free-checkup" %} (required){% else %} (optional){% endif %}</label>
-      <input class="field-input" type="url" id="{{ fp }}-site-url" name="site_url" autocomplete="url" maxlength="300"{% if fp == "free-checkup" %} required aria-required="true"{% endif %} aria-describedby="{{ fp }}-site-url-help">
+      <label class="field-label" for="{{ fp }}-site-url">Your website (optional)</label>
+      <input class="field-input" type="url" id="{{ fp }}-site-url" name="site_url" autocomplete="url" maxlength="300" aria-describedby="{{ fp }}-site-url-help">
       <p class="field-error" id="{{ fp }}-site-url-error" hidden></p>
-      <p class="field-help" id="{{ fp }}-site-url-help">{% if fp == "free-checkup" %}This is the site we'll look at for your write-up, for example yourbusiness.com.{% else %}If you have one, the address helps us see what you're working with.{% endif %}</p>
+      <p class="field-help" id="{{ fp }}-site-url-help">If you have one, the address helps us understand what you're working with.</p>
     </div>
     {% endif %}
 
@@ -97,7 +97,7 @@
 
   <div id="{{ fp }}-success" class="rounded-2xl border-2 border-green-700 bg-green-50 p-6 text-green-900" tabindex="-1" data-success hidden>
     <p class="text-xl font-semibold">{% if fp == "free-checkup" %}Thanks. We got your request.{% else %}Thanks. We got your message.{% endif %}</p>
-    <p class="mt-2">{% if fp == "free-checkup" %}We'll reply within {{ site.responseTime }} to confirm, and your free write-up will come by email.{% else %}We'll reply within {{ site.responseTime }} to say hello and, if you asked for a call, to find a time.{% endif %}</p>
+    <p class="mt-2">{% if fp == "free-checkup" %}We'll reply within {{ site.responseTime }} with your free suggestions.{% else %}We'll reply within {{ site.responseTime }} to say hello and, if you asked for a call, to find a time.{% endif %}</p>
     <p class="mt-4"><a class="link" href="/">Back to the home page</a></p>
   </div>
 

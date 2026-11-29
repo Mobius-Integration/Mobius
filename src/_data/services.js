@@ -1,12 +1,12 @@
 // The six things Mobius does. Rendered on /services/ and summarized on the home page.
 // `package` is the id of the most relevant entry in packages.js.
 // Keep this file free of CSS class names.
-module.exports = [
+const services = [
   {
     id: "websites",
     icon: "🖥️",
     name: "Websites that work",
-    summary: "Fast, mobile-first sites that load quickly, read clearly and turn visitors into calls and bookings.",
+    summary: "Websites that help customers find, contact, and book your business.",
     bullets: [
       "New sites and rebuilds of outdated ones",
       "Speed and mobile fixes on the site you have",
@@ -19,7 +19,7 @@ module.exports = [
     id: "accessibility",
     icon: "♿",
     name: "Accessibility audits & fixes",
-    summary: "We test your site the way people with disabilities use it, then fix what gets in their way.",
+    summary: "We make your online services easier for every customer to use.",
     bullets: [
       "Testing against WCAG 2.1 AA, by keyboard and screen reader",
       "Fixes for labels, contrast, alt text and booking flows",
@@ -32,7 +32,7 @@ module.exports = [
     id: "automation",
     icon: "⚡",
     name: "Booking & follow-up automation",
-    summary: "Every inquiry answered in minutes, every appointment reminded, every no-show followed up, without adding staff.",
+    summary: "Routine replies, reminders, and follow-ups can run on their own.",
     bullets: [
       "Instant replies to new inquiries",
       "Online booking, confirmations and reminders",
@@ -45,7 +45,7 @@ module.exports = [
     id: "google",
     icon: "📍",
     name: "Google presence & reviews",
-    summary: "Show up correctly when locals search, and turn happy customers into reviews.",
+    summary: "Keep your business information easy to find and make review requests part of the follow-up.",
     bullets: [
       "Google Business Profile set up and cleaned up",
       "Hours, menus and services kept accurate",
@@ -58,7 +58,7 @@ module.exports = [
     id: "ai",
     icon: "🧠",
     name: "Custom tools & AI",
-    summary: "Practical AI and integrations for the work your team repeats every day.",
+    summary: "Connect the tools you use so information is entered once and routine work can run on its own.",
     bullets: [
       "Assistants that answer from your own documents",
       "Systems connected so data is entered once",
@@ -81,3 +81,6 @@ module.exports = [
     package: "partner"
   }
 ];
+
+module.exports = ["automation", "ai", "everyday", "google", "accessibility", "websites"]
+  .map(id => services.find(service => service.id === id));

@@ -8,17 +8,17 @@ const oneTime = [
     name: "Free Tech Checkup",
     price: "Free",
     priceNote: "20-minute call + written report",
-    tagline: "Find out what's costing you customers before you spend a dollar.",
+    tagline: "Find a practical first step for the work that keeps taking your time.",
     bestFor: "Any local business that isn't sure where to start.",
     includes: [
-      "Mobile and speed check of your website",
-      "Accessibility scan of your key pages",
+      "Review of the tools and repeat tasks you tell us about",
+      "Check that customers can use the online parts of your business",
       "Test of your booking or contact flow, start to finish",
-      "Review of your Google Business Profile",
-      "Plain-English report with your top fixes, ranked"
+      "Look at how customers find and contact your business online",
+      "Plain-English quick-wins plan with practical next steps"
     ],
     timeline: "Report within 3 business days of the call",
-    cta: { label: "Book my free checkup", href: "/free-checkup/" },
+    cta: { label: "Get my free suggestions", href: "/free-checkup/" },
     featured: false
   },
   {
@@ -26,8 +26,8 @@ const oneTime = [
     name: "Website & Accessibility Tune-Up",
     price: "From $497",
     priceNote: "$497 fix plan, or from $997 done for you",
-    tagline: "Fix the problems visitors and automated scanners find on the site you already have.",
-    bestFor: "Businesses with an existing website that's hard to use or flagged in a checkup.",
+    tagline: "Make the site you already have easy for every customer to use, on any phone.",
+    bestFor: "Businesses whose current site is hard to use on a phone or hard to book from.",
     includes: [
       "Fix Plan ($497): step-by-step fixes your own web team can follow, in priority order",
       "Written requests to your vendors for the parts only they can fix",
@@ -37,7 +37,7 @@ const oneTime = [
       "Before-and-after report you can keep on file"
     ],
     timeline: "Fix Plan in 5 business days; fixes typically 1 week",
-    cta: { label: "Start with a free checkup", href: "/free-checkup/" },
+    cta: { label: "Get my free suggestions", href: "/free-checkup/" },
     featured: false,
     finePrint:
       "The Fix Plan fee is credited in full if you have us make the fixes within 30 days. We fix and document what we find against WCAG 2.1 AA. We are not a law firm, and no one can honestly guarantee legal compliance."
@@ -58,7 +58,7 @@ const oneTime = [
       "Win-back campaign for customers you haven't seen in months"
     ],
     timeline: "Live 48 hours after you give us access",
-    cta: { label: "Book a free checkup first", href: "/free-checkup/" },
+    cta: { label: "Get my free suggestions", href: "/free-checkup/" },
     featured: true
   },
   {
@@ -66,7 +66,7 @@ const oneTime = [
     name: "Website Launch",
     price: "From $1,497",
     priceNote: "one-time",
-    tagline: "A fast, modern site that works on every phone and for every visitor.",
+    tagline: "A usable website that helps customers find, contact, or book you.",
     bestFor: "New businesses, or a site that's too old to be worth fixing.",
     includes: [
       "Up to 5 pages, written and designed for you",
@@ -76,7 +76,7 @@ const oneTime = [
       "Google Business Profile set up or cleaned up"
     ],
     timeline: "Typically 2 weeks",
-    cta: { label: "Talk through your site", href: "/contact/" },
+    cta: { label: "Talk through a project", href: "/contact/" },
     featured: false
   },
   {
@@ -94,7 +94,7 @@ const oneTime = [
       "A fixed quote before any work starts"
     ],
     timeline: "Scoped per project",
-    cta: { label: "Describe your problem", href: "/contact/" },
+    cta: { label: "Tell us what eats your week", href: "/contact/" },
     featured: false
   }
 ];
@@ -105,7 +105,7 @@ const monthly = [
     name: "Tech Partner",
     price: "$297",
     priceNote: "per month",
-    tagline: "One team that keeps your tech working, so you don't have to think about it.",
+    tagline: "One team to help keep your tools connected and routine work running.",
     bestFor: "Businesses that want someone to call instead of five different vendors.",
     includes: [
       "Monthly health check: site, forms, booking and accessibility",
@@ -114,7 +114,7 @@ const monthly = [
       "Replies within one business day",
       "Monthly report in plain English"
     ],
-    cta: { label: "Ask about Tech Partner", href: "/contact/" },
+    cta: { label: "Ask about monthly help", href: "/contact/" },
     featured: true
   },
   {
@@ -122,7 +122,7 @@ const monthly = [
     name: "Tech Partner Plus",
     price: "$597",
     priceNote: "per month",
-    tagline: "For businesses that are actively growing and changing things every month.",
+    tagline: "For businesses with ongoing changes to their tools and day-to-day work.",
     bestFor: "Multi-location businesses or teams with ongoing projects.",
     includes: [
       "Everything in Tech Partner",
@@ -131,7 +131,7 @@ const monthly = [
       "Front of the queue for requests",
       "Help managing your other tech vendors"
     ],
-    cta: { label: "Ask about Plus", href: "/contact/" },
+    cta: { label: "Ask about Tech Partner Plus", href: "/contact/" },
     featured: false
   }
 ];

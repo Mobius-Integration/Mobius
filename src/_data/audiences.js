@@ -13,7 +13,7 @@ module.exports = [
     icon: "🦷",
     name: "Dental & medical practices",
     pains: ["Front desk buried in reminder calls", "New-patient forms answered hours later", "No-shows with no follow-up"],
-    wins: ["Instant replies to new patients", "Reminders that keep health details out of texts", "Automatic no-show rebooking"]
+    wins: ["New-patient inquiry replies with a link to contact the practice", "Appointment reminders with no health details in texts", "A follow-up that invites patients to call to rebook"]
   },
   {
     id: "medspa-salon",

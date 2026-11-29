@@ -29,14 +29,14 @@ module.exports = {
   nav: [
     { label: "Services", href: "/services/" },
     { label: "Packages", href: "/pricing/" },
-    { label: "Who We Serve", href: "/industries/" },
+    { label: "By Industry", href: "/industries/" },
     { label: "Examples", href: "/portfolio/" },
     { label: "About", href: "/about/" },
     { label: "Blog", href: "/blog/" },
     { label: "Contact", href: "/contact/" }
   ],
-  cta: { label: "Free Tech Checkup", href: "/free-checkup/" },
-  // The primary button on the home page and in the header: the same free write-up the first email offers.
+  cta: { label: "Get my free suggestions", href: "/free-checkup/" },
+  // The primary button on the home page and in the header.
   writeupCta: { label: "Get my free suggestions", href: "/free-checkup/" },
   year: new Date().getFullYear()
 };

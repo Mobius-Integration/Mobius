@@ -1,57 +1,50 @@
 ---
 layout: base
-title: Free Website Write-Up
+title: Free Quick-Wins Plan
 permalink: /free-checkup/
-description: Get a free short write-up of your website from a Tampa Bay tech partner, with screenshots of what we see. No charge, nothing to sign.
+description: Tell us what eats your week and which tools you use. Get free, practical suggestions for routine replies, reminders, follow-ups and connected tools.
 ---
-
-{% set checkup = null %}
-{% for p in packages.all %}
-  {% if p.id == "checkup" %}{% set checkup = p %}{% endif %}
-{% endfor %}
 
 <section class="hero-local px-4 pb-8 pt-12 md:pb-10 md:pt-16">
   <div class="wrap">
     <p class="eyebrow">Free. No charge. No pressure.</p>
-    <h1 class="h-display mt-4 max-w-3xl">Get your free website write-up</h1>
-    <p class="lede mt-5 max-w-2xl">Send us your name, your email and your website address. We'll look at your site the way a customer would, on a phone and on a computer, and email you a short write-up with screenshots of what we see.</p>
+    <h1 class="h-display mt-4 max-w-3xl">Your free quick-wins plan</h1>
+    <p class="lede mt-5 max-w-2xl">Tell us what eats your week. You'll hear back within one business day.</p>
   </div>
 </section>
 
 <section class="bg-white px-4 pb-16 pt-8 md:pb-20">
   <div class="wrap grid items-start gap-10 md:grid-cols-5 md:gap-12">
-
     <div class="md:col-span-2">
-      <h2 class="h-section">What's in your write-up</h2>
+      <h2 class="h-section">Tell us what takes your time</h2>
+      <p class="mt-4 text-gray-700">Share your kind of business, the tools you use, and the task that keeps coming back. A website address is optional.</p>
       <ul class="mt-6 space-y-3">
-        {% set writeupItems = [
-          "Screenshots of what we see on your website, on a phone and on a computer",
-          "The problems most likely to be costing you customers, in plain English",
-          "Whether people can easily book or contact you",
-          "Whether people using a screen reader or a keyboard can use your site",
-          "Which fixes matter most, and which ones you can do yourself"
+        {% set planItems = [
+          "Ideas for routine replies, reminders, or follow-ups",
+          "Ways to connect tools so information is entered once",
+          "A look at whether customers can use your online options",
+          "Practical next steps based on what you tell us"
         ] %}
-        {% for item in writeupItems %}
+        {% for item in planItems %}
         <li class="flex gap-3">
           {% include "partials/check-icon.njk" %}
           <span>{{ item }}</span>
         </li>
         {% endfor %}
       </ul>
-      <p class="mt-6 font-medium text-gray-900">It's free. No charge, and nothing to sign.</p>
-      <p class="mt-1 text-gray-700">We reply within {{ site.responseTime }}. We only write up what we actually see on your site.</p>
+      <p class="mt-6 font-medium text-gray-900">It's free, and there's nothing to sign.</p>
+      <p class="mt-1 text-gray-700">We reply within {{ site.responseTime }}.</p>
     </div>
 
     <div class="md:col-span-3">
       <div class="card">
         {% set formSource = "free-checkup" %}
-        {% set formHeading = "Request your free write-up" %}
-        {% set formButton = "Get my free website write-up" %}
+        {% set formHeading = "Request your free quick-wins plan" %}
+        {% set formButton = "Get my free suggestions" %}
         {% set showSiteUrl = true %}
         {% include "partials/lead-form.njk" %}
       </div>
     </div>
-
   </div>
 </section>
 
@@ -59,38 +52,25 @@ description: Get a free short write-up of your website from a Tampa Bay tech par
   <div class="wrap-narrow">
     <h2 class="h-section">What happens next</h2>
     <ol class="mt-8 list-decimal space-y-4 pl-6 text-lg marker:font-medium marker:text-gulf-700">
-      <li><strong>You send the form.</strong> It's short, and you can skip anything marked optional.</li>
+      <li><strong>You send the form.</strong> Share what work repeats and the tools involved.</li>
       <li><strong>We reply within {{ site.responseTime }}</strong> to confirm we have it.</li>
-      <li><strong>You get your write-up by email.</strong> It's in plain English, with screenshots of what we saw.</li>
-      <li><strong>If you'd like to talk it through,</strong> we'll set up a quick call. {{ site.callHours }}. If you wouldn't, that's fine too.</li>
-      <li><strong>You decide what, if anything, to do.</strong> You can fix things yourself, hire us, or do nothing.</li>
+      <li><strong>We send practical suggestions.</strong> They may cover replies, reminders, follow-ups, connected tools, or ways customers can use your online options.</li>
+      <li><strong>You decide what, if anything, to do.</strong> If you want help, we'll agree on a fit and a written price before work starts.</li>
     </ol>
   </div>
 </section>
 
 <section class="section">
   <div class="wrap-narrow">
-    <h2 class="h-section">Want a deeper look?</h2>
-    <p class="mt-4 text-lg text-gray-700">Some owners want more than a write-up. Our free Tech Checkup is a 20-minute call plus a written report. Ask for it in the form, in the message box, and we'll set it up.</p>
-    {% if checkup %}
-    <ul class="mt-6 space-y-3">
-      {% for item in checkup.includes %}
-      <li class="flex gap-3">
-        {% include "partials/check-icon.njk" %}
-        <span>{{ item }}</span>
-      </li>
-      {% endfor %}
-    </ul>
-    <p class="mt-6 text-gray-700">{{ checkup.price }}. {{ checkup.timeline }}.</p>
-    {% endif %}
-    <p class="mt-4 text-gray-700">The accessibility part is a technical review, not legal advice. Mobius is not a law firm.</p>
+    <h2 class="h-section">Want help putting it in place?</h2>
+    <p class="mt-4 text-lg text-gray-700">Tell us which suggestion you'd like help with. We'll discuss what fits and give you a price in writing before work starts. You can also decide to do nothing.</p>
+    <p class="mt-4 text-gray-700">Accessibility helps every customer use your online options.</p>
   </div>
 </section>
 
 <section class="section bg-white">
   <div class="wrap-narrow">
     <h2 class="h-section">No strings</h2>
-    <p class="mt-4 text-lg text-gray-700">The write-up is yours whether or not you ever hire us. There's no contract to sign and no card to put down. If a fix is something you can do yourself, we'll say so.</p>
-    <p class="mt-4 text-gray-700">Would you rather talk first? <a class="link" href="/contact/">Send us a message instead</a>.</p>
+    <p class="mt-4 text-lg text-gray-700">The quick-wins plan is free, and there's no obligation to hire us. If you'd rather ask a question first, <a class="link" href="/contact/">tell us what you need</a>.</p>
   </div>
 </section>
