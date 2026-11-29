@@ -5,6 +5,25 @@ permalink: /industries/
 description: "See practical quick wins for Tampa Bay restaurants, medical offices, salons, contractors, shops, gyms and real estate teams. Find routine work that could run on its own."
 ---
 
+<style>
+.industry-deep .jump-links{display:flex;flex-wrap:wrap;gap:.6rem;margin:0 0 1rem}
+.industry-deep .jump-link{display:inline-flex;align-items:center;gap:.45rem;min-height:44px;padding:.35rem .8rem;border:2px solid var(--teal-text);border-radius:999px;background:#fff;color:var(--ink);font-weight:700;text-decoration:none}
+.industry-deep .jump-link:hover,.industry-deep .jump-link:focus-visible{background:var(--teal-tint)}
+.industry-deep .jump-link .scene{width:30px;height:28px;flex:none}
+.industry-detail{scroll-margin-top:6rem;padding:2rem 1.5rem;border-radius:1.25rem;margin:1rem 0;color:var(--ink)}
+.industry-detail:nth-of-type(3n+1){background:var(--pink-tint)}
+.industry-detail:nth-of-type(3n+2){background:var(--teal-tint)}
+.industry-detail:nth-of-type(3n){background:var(--yellow-tint)}
+.industry-detail .scene{display:block;width:92px;height:82px;margin:0 0 .6rem}
+.industry-detail h2{font-size:1.65rem;font-weight:700;line-height:1.2;margin:0 0 .9rem}
+.industry-detail p{max-width:62rem;margin:.65rem 0}
+.industry-detail .chips{display:flex;flex-wrap:wrap;gap:.5rem;margin:.5rem 0 1rem}
+.industry-detail .chip{display:inline-flex;align-items:center;min-height:44px;padding:.45rem .8rem;border:2px solid var(--teal-text);border-radius:999px;background:#fff;font-weight:600}
+.industry-deep a.pricing-link{color:#00646A;font-weight:800;text-decoration:underline;text-underline-offset:3px}
+.industry-deep :focus-visible{outline:3px solid #00646A;outline-offset:3px}
+@media(max-width:640px){.industry-detail{padding:1.4rem 1rem}.industry-detail .scene{width:76px;height:68px}}
+</style>
+
 <section class="section">
   <div class="wrap page-hero-grid">
     <div>
@@ -17,12 +36,24 @@ description: "See practical quick wins for Tampa Bay restaurants, medical office
   </div>
 </section>
 
-<section class="section pt-0 md:pt-0" aria-label="Quick wins by industry">
+<section class="section pt-0 md:pt-0 industry-deep" aria-label="Industry examples">
   <div class="wrap">
-    {% set industryCtaHref = "/free-checkup/" %}
-    {% set industryCtaLabel = "Get my free suggestions" %}
-    {% include "partials/industry-picker.njk" %}
-    <p class="mt-4 text-gray-700">These are examples of useful first steps, not promised results.</p>
+    <nav class="jump-links" aria-label="Jump to an industry">
+      {% for industry in industries %}<a class="jump-link" href="#{{ industry.anchor }}">{{ industry.scene | replace('role="img"', 'aria-hidden="true"') | safe }}<span>{{ industry.name }}</span></a>{% endfor %}
+    </nav>
+    <p class="mb-6 text-gray-700">These are examples of useful first steps, not promised results.</p>
+    {% for industry in industries %}
+    <section class="industry-detail" id="{{ industry.anchor }}" aria-labelledby="{{ industry.anchor }}-heading">
+      {{ industry.scene | safe }}
+      <h2 id="{{ industry.anchor }}-heading">{{ industry.name }}</h2>
+      <p><strong>The week:</strong> {{ industry.week }}</p>
+      <p><strong>Tools we usually connect</strong></p>
+      <div class="chips" aria-label="Tools we usually connect">{% for tool in industry.tools %}<span class="chip">{{ tool }}</span>{% endfor %}</div>
+      <p><strong>A typical first fix:</strong> {{ industry.firstFix }}</p>
+      <p><strong>Where it fits:</strong> <a class="pricing-link" href="/pricing/">{{ industry.fits }}</a></p>
+    </section>
+    {% endfor %}
+    <p class="mt-8 text-gray-800">After it's set up, <a class="pricing-link" href="/pricing/">Tech Partner ($297/mo)</a> keeps it running: monitoring, a monthly health check, and up to two hours of changes.</p>
   </div>
 </section>
 
