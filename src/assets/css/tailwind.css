@@ -1706,15 +1706,6 @@ main:focus{
   background:linear-gradient(180deg,#FFF6D6 0%,#FFFDF4 75%,#fff 100%)
 }
 
-.band-gulf{
-  background:var(--ink);
-  color:#fff
-}
-
-.band-gulf h2,.band-gulf>div>p{
-  color:#fff
-}
-
 .field-label {
   margin-bottom: 0.25rem;
   display: block;
@@ -1808,6 +1799,10 @@ main:focus{
   position: fixed;
 }
 
+.absolute {
+  position: absolute;
+}
+
 .sticky {
   position: sticky;
 }
@@ -1839,10 +1834,6 @@ main:focus{
 
 .mb-4 {
   margin-bottom: 1rem;
-}
-
-.mb-5 {
-  margin-bottom: 1.25rem;
 }
 
 .mb-6 {
@@ -1983,6 +1974,10 @@ main:focus{
 
 .border-collapse {
   border-collapse: collapse;
+}
+
+.transform {
+  transform: translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y));
 }
 
 .cursor-pointer {
@@ -2318,10 +2313,6 @@ main:focus{
   line-height: 1.75rem;
 }
 
-.font-bold {
-  font-weight: 700;
-}
-
 .font-medium {
   font-weight: 500;
 }
@@ -2332,14 +2323,6 @@ main:focus{
 
 .font-semibold {
   font-weight: 600;
-}
-
-.leading-7 {
-  line-height: 1.75rem;
-}
-
-.leading-8 {
-  line-height: 2rem;
 }
 
 .leading-relaxed {
