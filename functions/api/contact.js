@@ -22,6 +22,7 @@ const FIELDS = {
   site_url: 300,
   phone: 50,
   interest: SHORT_MAX,
+  tools: 300,
   preferred_time: SHORT_MAX,
   message: MESSAGE_MAX,
   source: 60,
@@ -40,7 +41,7 @@ const FIELD_LABELS = {
   ref: "email link code",
 };
 
-const FORM_PAGES = ["/contact/", "/free-checkup/"];
+const FORM_PAGES = ["/", "/contact/", "/free-checkup/"];
 
 export async function onRequestPost(context) {
   const { request, env } = context;
@@ -72,6 +73,7 @@ export async function onRequestPost(context) {
   for (const key of Object.keys(FIELDS)) {
     lead[key] = clean(body[key], key === "message");
   }
+  if (lead.tools) lead.message = `Tools: ${lead.tools}\n${lead.message}`.trim();
 
   for (const [key, max] of Object.entries(FIELDS)) {
     if (key === "source") continue;
@@ -209,14 +211,20 @@ async function readBody(request) {
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw Object.assign(new Error("bad json"), { code: "bad_body" });
     }
-    return { fields: data, wasJson: true };
+    const fields = { ...data };
+    if (Array.isArray(data.tools)) fields.tools = data.tools.map((value) => clean(value, false)).filter(Boolean).join(", ").slice(0, 300);
+    else if (typeof data.tools === "string") fields.tools = data.tools.slice(0, 300);
+    return { fields, wasJson: true };
   }
 
   if (type.includes("application/x-www-form-urlencoded") || type === "") {
     const fields = {};
+    const toolValues = [];
     for (const [k, v] of new URLSearchParams(text)) {
-      if (!(k in fields)) fields[k] = v;
+      if (k === "tools") toolValues.push(v);
+      else if (!(k in fields)) fields[k] = v;
     }
+    if (toolValues.length) fields.tools = toolValues.join(", ").slice(0, 300);
     return { fields, wasJson: false };
   }
 
@@ -353,10 +361,12 @@ function errorTarget(request, source) {
     if (ref) {
       const u = new URL(ref);
       if (u.origin === new URL(request.url).origin && FORM_PAGES.includes(u.pathname)) path = u.pathname;
+      else if (source === "home") path = "/";
     }
   } catch {
     /* fall back to the contact page */
   }
+  if (source === "home" && path === "/contact/") path = "/";
   const hash = source ? `#${source}-form-error` : "";
   return `${path}?error=1${hash}`;
 }
