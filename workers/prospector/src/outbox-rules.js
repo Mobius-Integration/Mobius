@@ -171,10 +171,28 @@ export const familiesOf = (issues) => [...new Set(issues.map(familyOf).filter(Bo
 
 const lcFirst = (s) => (s ? s.charAt(0).toLowerCase() + s.slice(1) : s);
 
-// n: 1 = a nudge (day 4), 2 = the last note (a week after that). kind: "client" or "partner". extra: one more
-// current finding from a fresh check (client only).
-export function followupBody({ n, kind, name, extra }) {
+// The quick-win ("busywork") first email (angle test, 2026-11-30) has the subject "An idea for X".
+// Its follow-ups and reply drafts never mention a website or a write-up.
+export const isBusywork = (subject) => /^\s*An idea for\b/i.test(String(subject || ""));
+
+// n: 1 = a nudge (day 4), 2 = the last note (a week after that). kind: "client", "busywork" or "partner".
+// extra: one more current finding from a fresh check (website clients only). short: the name the first
+// email used ("An idea for X"), for busywork. saturdays: build days still open (meta.open_saturdays, e.g.
+// ["Dec 12", "Dec 19"]); Mario keeps them real, so a booked one is removed and the line drops when none remain.
+export function followupBody({ n, kind, name, extra, short, saturdays = [] }) {
   const who = String(name || "your business").trim();
+  if (kind === "busywork") {
+    const s = String(short || who).trim();
+    const days = (Array.isArray(saturdays) ? saturdays : []).map((d) => String(d).trim()).filter(Boolean).slice(0, 2);
+    if (n === 1) {
+      const open = days.length === 2
+        ? ` I've set aside two Saturdays, ${days[0]} and ${days[1]}, to build one setup each, and there are three founding spots.`
+        : days.length === 1 ? ` I've set aside Saturday ${days[0]} to build one setup, and there are three founding spots.` : "";
+      return `Hi there,\n\nPlot twist: I didn't hit send on this. It sent itself. That's the whole pitch, honestly.${open} Want three ideas for ${s}, with prices${open ? ", to see if one fits" : ""}? Reply "yes". No charge.`;
+    }
+    const last = days.length ? `I still have Saturday ${days[days.length - 1]} open for one build, if you'd like the three ideas for ${s} first. Just reply "yes".` : `If having the weekly busywork run itself ever sounds good, I'm a reply away.`;
+    return `Hi there,\n\nLast one, promise. The robots and I will leave you alone after this. ${last}\n\nIf you'd rather not hear from me again, just reply STOP.`;
+  }
   if (kind === "partner") {
     return n === 1
       ? "Hi there,\n\nFollowing up on my note about sending clients our way. If it's easier to talk it through, a 15-minute coffee or call works. And if the timing is wrong, no problem at all."

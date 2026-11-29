@@ -12,7 +12,7 @@
 // anything that fails the check falls back to an offer to talk.
 
 import { callAgent } from "./agent.js";
-import { sqlTime } from "./outbox-rules.js";
+import { sqlTime, isBusywork } from "./outbox-rules.js";
 import { esc, TEXT_SIGNATURE, typeLabel, button } from "./digest.js";
 import { runDraft } from "../../shared/ai.js";
 import { partnerGroup } from "./partners.js";
@@ -122,8 +122,19 @@ const PARTNER_TERMS = {
 
 // The reply draft's text. findings: the write-up's findings (only when the PDF is attached).
 // clean: a fresh look found nothing to fix. writeupLater: the PDF couldn't be made in time.
-export function composeDraft({ first, intent, partner = false, group = null, findings = [], attached = false, answer = null, clean = false }) {
+export function composeDraft({ first, intent, partner = false, group = null, findings = [], attached = false, answer = null, clean = false, busywork = false }) {
   const parts = [`Hi ${first || "there"},`];
+  if (busywork && !partner) {
+    // The quick-win email offered "three ideas, with prices": never a website write-up.
+    const ideas = "I'll send over the three ideas with prices within one business day.";
+    if (intent === "no") parts.push("Thanks for letting me know, and no worries. I won't follow up.", "If you ever want a hand with the busywork side of things, I'm a reply away.");
+    else if (intent === "later") parts.push("No problem at all, thanks for letting me know.", "If anything changes, I'm a reply away.");
+    else if (intent === "call") parts.push("Thanks, happy to talk. What day and time work for you this week? Ten minutes is plenty to start.", `If it helps, ${ideas.charAt(0).toLowerCase()}${ideas.slice(1)}`);
+    else if (intent === "question") parts.push(`Thanks for writing back. ${answer || FALLBACK_ANSWER}`, `Either way, ${ideas.charAt(0).toLowerCase()}${ideas.slice(1)}`);
+    else parts.push(`Thanks for the reply. ${ideas}`, "What booking or scheduling tool do you use, if any? That helps me make them fit.");
+    parts.push(TEXT_SIGNATURE);
+    return parts.join("\n\n");
+  }
   const list = findings.slice(0, 3).map((f, i) => `${i + 1}. ${f.title}`).join("\n");
   const shortVersion = attached && list ? ` The short version:\n\n${list}` : "";
 
@@ -184,7 +195,8 @@ export async function recordReply(env, p, e) {
   return { queued: queued && !!(ins.meta && ins.meta.changes) };
 }
 
-const REPLY_SQL = `SELECT r.*, p.name, p.domain, p.website, p.category, p.kind, p.track
+const REPLY_SQL = `SELECT r.*, p.name, p.domain, p.website, p.category, p.kind, p.track,
+  (SELECT o.draft_subject FROM outreach o WHERE o.id = r.outreach_id) AS o_subject
   FROM replies r JOIN prospects p ON p.id = r.prospect_id`;
 
 // Every 15 minutes (after the poll). Drafts answers for at most `limit` new replies. deps lets tests swap
@@ -219,23 +231,24 @@ export async function processReplies(env, st, now = new Date(), deps = {}, limit
 async function draftOne(env, cfg, r, deps) {
   const db = env.DB;
   const partner = r.track === "partner";
+  const busywork = !partner && isBusywork(r.o_subject);
   const intent = replyIntent(r.text);
   const answer = intent === "question" ? await (deps.answer || answerQuestion)(env, r, partner).catch(() => null) : null;
   // The write-up goes to a client who didn't say no (a recent one is reused).
   let w = null;
-  if (!partner && intent !== "no") {
+  if (!partner && !busywork && intent !== "no") {
     w = (await recentWriteup(env, r.prospect_id).catch(() => null)) || (await (deps.createWriteup || createWriteup)(env, r.prospect_id, { via: "reply" }));
   }
   const attached = !!(w && w.ok && w.findings && w.findings.length && w.pdf);
   const clean = !!(w && w.ok && w.findings && !w.findings.length);
-  const body = composeDraft({ first: firstName(r.from_name), intent, partner, group: partner ? partnerGroup(r) : null, findings: attached ? w.findings : [], attached, answer, clean });
+  const body = composeDraft({ first: firstName(r.from_name), intent, partner, group: partner ? partnerGroup(r) : null, findings: attached ? w.findings : [], attached, answer, clean, busywork });
   const payload = { threadId: r.thread_id, to: r.from_addr, body };
   if (attached) payload.attachment = { name: w.filename, b64: toBase64(w.pdf) };
   const res = await (deps.callAgent || callAgent)(cfg, "draft", payload, { timeoutMs: 120000 });
   if (!res || !res.ok) throw new Error((res && res.error) || "the agent didn't make the draft");
   await db.prepare("UPDATE replies SET state = 'drafted', intent = ?, writeup_id = ?, draft_id = ?, draft_to = ?, note = ?, updated_at = datetime('now') WHERE id = ?")
     .bind(intent, w && w.ok ? w.id : null, res.draft_id || null, res.to ? String(res.to).slice(0, 254) : null, res.existing ? "a draft was already waiting in that thread" : null, r.id).run();
-  await notifyDrafted(env, r, { intent, w, attached, clean, answer, res, body });
+  await notifyDrafted(env, r, { intent, w, attached, clean, answer, res, body, busywork });
 }
 
 // ---------------------------------------------------------------------------
@@ -270,11 +283,12 @@ async function sendNote(env, subject, lines, buttons) {
   }
 }
 
-async function notifyDrafted(env, r, { intent, w, attached, clean, answer, res, body }) {
+async function notifyDrafted(env, r, { intent, w, attached, clean, answer, res, body, busywork = false }) {
   const name = displayName(r.name);
   const draftLines = String(body || "").split(/\r?\n/).map(x => x.trim()).filter(Boolean).slice(0, 3).join(" ").slice(0, 300);
   const lines = [`${name} replied:`, snippetOf(r) || "(no reply text)"];
-  if (INTENT_LINES[intent]) lines.push(INTENT_LINES[intent]);
+  if (busywork && (intent === "yes" || intent === "other" || intent === "question" || intent === "call")) lines.push("They got the quick-win email, so the draft promises their three ideas with prices within one business day (no website write-up). Ask Claude to draft the three ideas for you to check.");
+  else if (INTENT_LINES[intent]) lines.push(INTENT_LINES[intent]);
   if (draftLines) lines.push(`Draft answer: ${draftLines}`);
   lines.push(res.existing
     ? "A draft was already waiting in that Gmail thread, so I left it as it was."

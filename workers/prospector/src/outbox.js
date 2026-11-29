@@ -26,7 +26,7 @@ import { recordReply, processReplies } from "./replykit.js";
 import { verifyInBrowser } from "./writeup.js";
 import {
   etParts, etToUtc, addDays, sqlTime, parseSql, isSendDay, nextSendDay, WINDOW, dailyCap, planSlots, restaurantHold,
-  familiesOf, followupBody, classifyReply, lastSlotMinutes, SENDS_PER_TICK, emailRank,
+  familiesOf, followupBody, isBusywork,classifyReply, lastSlotMinutes, SENDS_PER_TICK, emailRank,
 } from "./outbox-rules.js";
 import { possessive } from "./names.js";
 
@@ -490,7 +490,8 @@ async function sendTouch(env, st, row, now) {
   if (pre.defer) { await db.prepare("UPDATE touches SET due_at = ? WHERE id = ?").bind(sqlTime(nextMorning(etParts(now).ymd, row.category)), row.tid).run(); return false; }
   if (pre.hold) { await db.prepare("UPDATE touches SET due_at = ?, note = ? WHERE id = ?").bind(sqlTime(new Date(now.getTime() + 86400000)), pre.hold, row.tid).run(); return false; }
   let extra = null;
-  if (row.track !== "partner" && row.n === 1) {
+  const busywork = row.track !== "partner" && isBusywork(row.draft_subject);
+  if (row.track !== "partner" && !busywork && row.n === 1) {
     const quoted = parseJson(row.quoted, []) || [];
     const current = findingsFor({ issues_json: JSON.stringify(pre.issues), category: row.category });
     const still = new Set(familiesOf(current));
@@ -507,8 +508,12 @@ async function sendTouch(env, st, row, now) {
       if (v.ran && v.missing.length) extra = null;
     }
   }
+  let saturdays = [];
+  if (busywork) {
+    try { saturdays = JSON.parse((await db.prepare("SELECT value FROM meta WHERE key = 'open_saturdays'").first() || {}).value || "[]"); } catch { saturdays = []; }
+  }
   const code = await codeForOutreach(db, row);
-  const body = linkedBody(`${followupBody({ n: row.n, kind: row.track === "partner" ? "partner" : "client", name: row.name, extra })}\n\n${footerText(env)}`, code);
+  const body = linkedBody(`${followupBody({ n: row.n, kind: row.track === "partner" ? "partner" : busywork ? "busywork" : "client", name: row.name, extra, short: busywork ? String(row.draft_subject).replace(/^\s*An idea for\s+/i, "").trim() : undefined, saturdays })}\n\n${footerText(env)}`, code);
   let res;
   try {
     res = await callAgent(agentCfg(st), "send", { to: row.to, subject: row.draft_subject, body, kind: "followup", followUp: true, threadId: row.thread_ref || null });
