@@ -197,16 +197,27 @@ export async function handleOfficeControl(id,env){
  if(id==="office:resume"){await env.DB.prepare("DELETE FROM meta WHERE key='office_paused'").run();return {type:7,data:{content:"The office is running again.",components:[]}};}
  const r=await startOfficeRun(env,{manual:true});return r.ok?{type:7,data:{content:"Standup started.",components:[]}}:{type:4,data:{content:`Couldn't start a standup: ${r.reason}.`,flags:64}};
 }
-export async function pollOffice(env){
- const now=new Date(),{h,min}=etParts(now);
- if(h===21&&min===30){
-  try { await env.DB.prepare("DELETE FROM site_events WHERE at < datetime('now','-180 days')").run(); }
-  catch(e){ if(!/no such table: site_events/i.test(e?.message||""))console.error("prospector: site event retention failed"); }
+async function retainSiteEvents(db, day) {
+ const key = "site_events_retention_day";
+ const last = await db.prepare("SELECT value FROM meta WHERE key=?").bind(key).first();
+ if (last?.value === day) return;
+ try {
+  await db.prepare("DELETE FROM site_events WHERE at < datetime('now','-180 days')").run();
+ } catch (e) {
+  if (!/no such table: site_events/i.test(e?.message || "")) throw e;
+ }
+ await db.prepare("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(key,day).run();
+}
+export async function pollOffice(env,now=new Date()){
+ const {h,min,ymd}=etParts(now);
+ if(h*60+min>=21*60+30){
+  try { await retainSiteEvents(env.DB,ymd); }
+  catch { console.error("prospector: site event retention failed"); }
  }
  try { await postEveningSummary(env,now); } catch (e) { console.error("prospector: evening summary failed:",e?.message||"unknown error"); }
  const stale=await env.DB.prepare("SELECT id,thread_id FROM office_runs WHERE state='active' AND created_at < datetime('now','-45 minutes')").all();
  for(const r of stale.results||[]){await env.DB.prepare("UPDATE office_runs SET state='failed',summary='Standup stalled and was closed.',done_at=datetime('now') WHERE id=?").bind(r.id).run();await env.DB.prepare("UPDATE studio_turns SET state='fallback',note='run closed' WHERE kind='office' AND run_id=? AND state IN ('pending','claimed')").bind(r.id).run();try{await postAgent(env,r.thread_id,"chief","This standup stalled and was closed. The next one starts on schedule.");}catch{}}
- const slot=officeSlot();if(slot)await startOfficeRun(env);const active=await env.DB.prepare("SELECT id,thread_id FROM office_runs WHERE state='active'").first();if(!active)return;const c=await cfg(env);const msgs=await discordApi(env,`/channels/${active.thread_id}/messages?limit=50`);const latest=(msgs||[]).filter(m=>!m.author?.bot&&c.admins?.includes(String(m.author?.id))).sort((a,b)=>BigInt(a.id)>BigInt(b.id)?-1:1)[0];if(latest){const old=await env.DB.prepare("SELECT value FROM meta WHERE key='office_last_mario'").first();if(old?.value!==latest.id){await env.DB.prepare("INSERT INTO meta(key,value) VALUES('office_last_mario',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(latest.id).run();const say=String(latest.content||"").slice(0,1500);const pending=await env.DB.prepare("SELECT id,prompt FROM studio_turns WHERE kind='office' AND run_id=? AND state='pending' ORDER BY id LIMIT 1").bind(active.id).first();if(pending){await env.DB.prepare("UPDATE studio_turns SET prompt=? WHERE id=?").bind(`Mario said (top priority; address directly): ${say}\n\n${pending.prompt}`,pending.id).run();}else await env.DB.prepare("INSERT INTO meta(key,value) VALUES('office_mario_pending',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(say).run();}}
+ const slot=officeSlot(now);if(slot)await startOfficeRun(env);const active=await env.DB.prepare("SELECT id,thread_id FROM office_runs WHERE state='active'").first();if(!active)return;const c=await cfg(env);const msgs=await discordApi(env,`/channels/${active.thread_id}/messages?limit=50`);const latest=(msgs||[]).filter(m=>!m.author?.bot&&c.admins?.includes(String(m.author?.id))).sort((a,b)=>BigInt(a.id)>BigInt(b.id)?-1:1)[0];if(latest){const old=await env.DB.prepare("SELECT value FROM meta WHERE key='office_last_mario'").first();if(old?.value!==latest.id){await env.DB.prepare("INSERT INTO meta(key,value) VALUES('office_last_mario',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(latest.id).run();const say=String(latest.content||"").slice(0,1500);const pending=await env.DB.prepare("SELECT id,prompt FROM studio_turns WHERE kind='office' AND run_id=? AND state='pending' ORDER BY id LIMIT 1").bind(active.id).first();if(pending){await env.DB.prepare("UPDATE studio_turns SET prompt=? WHERE id=?").bind(`Mario said (top priority; address directly): ${say}\n\n${pending.prompt}`,pending.id).run();}else await env.DB.prepare("INSERT INTO meta(key,value) VALUES('office_mario_pending',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(say).run();}}
 }
 
 // Deletes the threads and starter messages of manual test runs (slot manual:...) from #office. The pinned controls stay.

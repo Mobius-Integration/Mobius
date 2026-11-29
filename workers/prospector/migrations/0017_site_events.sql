@@ -1,6 +1,7 @@
 CREATE TABLE site_events (
   id INTEGER PRIMARY KEY,
   at TEXT NOT NULL DEFAULT (datetime('now')),
+  client_at TEXT NOT NULL,
   host TEXT NOT NULL,
   sid TEXT NOT NULL,
   name TEXT NOT NULL,
@@ -15,5 +16,6 @@ CREATE TABLE site_events (
 );
 
 CREATE INDEX site_events_at ON site_events(at);
+CREATE INDEX site_events_client_at ON site_events(client_at);
 CREATE INDEX site_events_name_at ON site_events(name, at);
 CREATE INDEX site_events_sid ON site_events(sid);

@@ -52,11 +52,27 @@ test("allowlists names and fields, trims lengths and drops private headers and p
   assert.deepEqual(JSON.parse(view[6]), {
     width: "s", utm_source: "c".repeat(60), utm_medium: "d".repeat(60), utm_campaign: "e".repeat(60),
   });
-  assert.deepEqual(view.slice(7), ["x".repeat(100), "US", "tablet", 1]);
+  assert.deepEqual(view.slice(7, 11), ["x".repeat(100), "US", "tablet", 1]);
   assert.deepEqual(rows.slice(1, 7).map((row) => JSON.parse(row[6])),
     [{ kind: "mailto" }, { kind: "internal", href: "/contact/" }, { kind: "outbound", href: "" },
       { on: false }, { depth: 25 }, { secs: 1800 }]);
   assert.doesNotMatch(JSON.stringify(rows), /private|203\.0\.113\.42|198\.51\.100\.1|Headless/);
+});
+
+test("stores valid client times and falls back to server time for invalid timestamps", async (t) => {
+  const now = Date.parse("2026-11-29T17:00:00.123Z");
+  t.mock.method(Date, "now", () => now);
+  const { send, body, batches } = setup();
+  body.events = [
+    now - 3600000, now - 86400000, now + 300000,
+    now - 86400001, now + 300001, String(now - 3600000), null, undefined,
+  ].map((t) => ({ ...body.events[0], t }));
+
+  assert.equal((await send()).status, 204);
+  assert.deepEqual(batches[0].map((row) => row[11]), [
+    "2026-11-29 16:00:00", "2026-11-28 17:00:00", "2026-11-29 17:05:00",
+    ...Array(5).fill("2026-11-29 17:00:00"),
+  ]);
 });
 
 test("accepts an allowed Origin or Referer and records the request host", async () => {

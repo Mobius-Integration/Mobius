@@ -330,7 +330,7 @@ async function loadBoard(env) {
 
 const TRAFFIC_WINDOWS = [["today", "Today"], ["7", "7 days"], ["30", "30 days"]];
 const trafficWindow = (value) => TRAFFIC_WINDOWS.some(([key]) => key === value) ? value : "7";
-const SITE_FILTER = "host = 'mobiusintegration.com' AND likely_bot = 0 AND at >= ? AND at < ?";
+const SITE_FILTER = "host = 'mobiusintegration.com' AND likely_bot = 0 AND client_at >= ? AND client_at < ?";
 const SITE_TOTALS = `SELECT COUNT(DISTINCT sid) AS visitors,
   COUNT(*) FILTER (WHERE name = 'pageview') AS views,
   COUNT(*) FILTER (WHERE name = 'form_start') AS starts,
@@ -357,8 +357,8 @@ export async function loadSiteTraffic(db, window, now = new Date()) {
     "name = 'click' AND json_extract(extra, '$.kind') = 'anchor' AND json_extract(extra, '$.href') = '#setup'",
     "name = 'form_start'", "name = 'form_submit'",
   ].map((condition, i) => `step${i} AS (
-    SELECT h.sid, MIN(h.id) AS id FROM home h
-    ${i ? `JOIN step${i - 1} p ON p.sid = h.sid AND h.id > p.id` : ""}
+    SELECT h.sid, MIN(h.position) AS position FROM home h
+    ${i ? `JOIN step${i - 1} p ON p.sid = h.sid AND h.position > p.position` : ""}
     WHERE ${condition} GROUP BY h.sid
   )`);
   const queries = [
@@ -376,7 +376,8 @@ export async function loadSiteTraffic(db, window, now = new Date()) {
     group("site_events.label", "name = 'industry_pick'"),
     group("site_events.label", "name = 'chip' AND json_extract(extra, '$.on') = 1"),
     `WITH home AS MATERIALIZED (
-      SELECT id, sid, name, extra FROM site_events WHERE ${SITE_FILTER} AND path = '/'
+      SELECT sid, name, extra, ROW_NUMBER() OVER (PARTITION BY sid ORDER BY client_at, id) AS position
+      FROM site_events WHERE ${SITE_FILTER} AND path = '/'
     ), ${funnel.join(", ")}
     SELECT ${funnel.map((_, i) => `(SELECT COUNT(*) FROM step${i}) AS s${i}`).join(", ")} LIMIT 1`,
     `SELECT json_extract(extra, '$.depth') AS depth, COUNT(DISTINCT sid) AS n FROM site_events

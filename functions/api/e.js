@@ -6,11 +6,16 @@ const NAMES = new Set([
 const UTM = ["utm_source", "utm_medium", "utm_campaign"];
 const CLICK_KINDS = new Set(["internal", "anchor", "tel", "mailto", "outbound"]);
 const INSERT = `INSERT INTO site_events
-  (host, sid, name, path, label, section, extra, ref_host, country, device, likely_bot)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+  (host, sid, name, path, label, section, extra, ref_host, country, device, likely_bot, client_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 const clean = (value, max) => typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, max) : "";
 const pathname = (value) => typeof value === "string" && /^\/(?!\/)/.test(value) ? clean(value.split(/[?#]/)[0], 200) : "";
+
+function clientTime(t, now) {
+  const time = Number.isFinite(t) && t >= now - 86400000 && t <= now + 300000 ? t : now;
+  return new Date(time).toISOString().replace("T", " ").slice(0, 19);
+}
 
 function domain(value) {
   // Accept DNS names only. Numeric and IPv6 addresses have no place in analytics.
@@ -78,6 +83,7 @@ export async function onRequest({ request, env }) {
   const response = new Response(null, { status: 204 });
   try {
     if (request.method !== "POST" || !env.DB || !allowedSource(request)) return response;
+    const now = Date.now();
     const body = await readBody(request);
     if (typeof body?.sid !== "string" || !/^[a-z0-9]{8,32}$/i.test(body.sid) || !Array.isArray(body.events)) return response;
 
@@ -89,7 +95,7 @@ export async function onRequest({ request, env }) {
     const bot = Number(/bot|crawl|spider|headless|preview|lighthouse|slurp|facebookexternalhit|curl|wget/i.test(ua));
     const insert = env.DB.prepare(INSERT);
     const rows = body.events.slice(0, 30).filter((event) => NAMES.has(event?.name))
-      .map((event) => insert.bind(host, body.sid, ...eventFields(event), country, device, bot));
+      .map((event) => insert.bind(host, body.sid, ...eventFields(event), country, device, bot, clientTime(event.t, now)));
     if (rows.length) await env.DB.batch(rows);
   } catch {
     // Collection is best effort, including when the table has not been created yet.

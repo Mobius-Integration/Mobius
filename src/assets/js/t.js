@@ -35,17 +35,37 @@
     try { sessionStorage.setItem("mbx_events", String(count)); } catch (_) {}
   }
 
+  var fetching = false;
   function flush() {
-    while (queue.length) {
+    while (queue.length && !fetching) {
       var size = Math.min(queue.length, 30), body;
       do {
         body = JSON.stringify({ sid: sid, events: queue.slice(0, size) });
         if (new Blob([body]).size <= 16384) break;
       } while (--size);
-      queue.splice(0, size || 1);
-      if (size && !(nav.sendBeacon && nav.sendBeacon("/api/e", body))) {
-        fetch("/api/e", { method: "POST", body: body, keepalive: true, credentials: "omit" }).catch(function () {});
+      if (!size) return;
+      try {
+        if (nav.sendBeacon && nav.sendBeacon("/api/e", body)) {
+          queue.splice(0, size);
+          continue;
+        }
+      } catch (_) {}
+      var pending;
+      try {
+        pending = fetch("/api/e", { method: "POST", body: body, keepalive: true, credentials: "omit" });
+      } catch (_) {
+        return;
       }
+      var batch = queue.splice(0, size);
+      fetching = true;
+      pending.then(function () {
+        fetching = false;
+        flush();
+      }, function () {
+        queue = batch.concat(queue);
+        fetching = false;
+      });
+      return;
     }
   }
 

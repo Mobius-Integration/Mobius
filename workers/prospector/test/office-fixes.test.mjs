@@ -134,3 +134,57 @@ test("evening summary posts at 9:30 PM New York once per day",async()=>{
  assert.equal(await postEveningSummary(env,new Date("2026-11-28T02:29:00Z")),false);assert.equal(await postEveningSummary(env,now),true);assert.equal(await postEveningSummary(env,now),false);
  assert.equal(calls.filter(c=>c.url.endsWith("/channels/400/messages")).length,1);
 });
+
+const retentionDay = (raw) => raw.prepare("SELECT value FROM meta WHERE key='site_events_retention_day'").get()?.value;
+const receiptCount = (raw) => raw.prepare("SELECT COUNT(*) AS n FROM site_events").get().n;
+const seedSiteEvent = (raw, receiptAge, clientAge) => raw.prepare(`INSERT INTO site_events
+  (at, client_at, host, sid, name, path, label, section, extra, ref_host, country, device, likely_bot)
+  VALUES (datetime('now', ?), datetime('now', ?), 'mobiusintegration.com', 'a', 'pageview', '/', '', '', '{}', '', '', '', 0)`
+).run(receiptAge, clientAge);
+
+test("site retention runs after a missed 9:30 PM tick, once per Tampa day by receipt time", async (t) => {
+  const DB = makeDb();
+  t.after(() => DB.raw.close());
+  const { pollOffice } = await import("../src/office.js");
+  const tick = (utc) => pollOffice({ DB }, new Date(utc));
+  seedSiteEvent(DB.raw, "-181 days", "-1 day");
+  seedSiteEvent(DB.raw, "-1 day", "-181 days");
+
+  await tick("2026-11-30T02:29:00Z");
+  assert.equal(retentionDay(DB.raw), undefined);
+  assert.equal(receiptCount(DB.raw), 2);
+  await tick("2026-11-30T03:15:00Z");
+  assert.equal(retentionDay(DB.raw), "2026-11-29");
+  assert.equal(receiptCount(DB.raw), 1);
+
+  seedSiteEvent(DB.raw, "-181 days", "-1 day");
+  await tick("2026-11-30T04:45:00Z");
+  assert.equal(receiptCount(DB.raw), 2);
+  await tick("2026-12-01T03:15:00Z");
+  assert.equal(retentionDay(DB.raw), "2026-11-30");
+  assert.equal(receiptCount(DB.raw), 1);
+});
+
+test("site retention retries delete errors and marks a missing table done", async (t) => {
+  const DB = makeDb();
+  t.after(() => DB.raw.close());
+  const { pollOffice } = await import("../src/office.js");
+  const log = t.mock.method(console, "error", () => {});
+  seedSiteEvent(DB.raw, "-181 days", "-1 day");
+  DB.raw.exec("CREATE TRIGGER block_retention BEFORE DELETE ON site_events BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+
+  await pollOffice({ DB }, new Date("2026-11-30T02:35:00Z"));
+  assert.equal(retentionDay(DB.raw), undefined);
+  assert.equal(receiptCount(DB.raw), 1);
+  assert.deepEqual(log.mock.calls.map((call) => call.arguments), [["prospector: site event retention failed"]]);
+
+  DB.raw.exec("DROP TRIGGER block_retention");
+  await pollOffice({ DB }, new Date("2026-11-30T02:40:00Z"));
+  assert.equal(retentionDay(DB.raw), "2026-11-29");
+  assert.equal(receiptCount(DB.raw), 0);
+
+  DB.raw.exec("DROP TABLE site_events");
+  await pollOffice({ DB }, new Date("2026-12-01T02:35:00Z"));
+  assert.equal(retentionDay(DB.raw), "2026-11-30");
+  assert.equal(log.mock.callCount(), 1);
+});

@@ -18,18 +18,19 @@ test("site traffic aggregates bounded production traffic and renders escaped lab
     async batch(statements) { return statements.map((statement) => statement.all()); },
   };
   const insert = raw.prepare(`INSERT INTO site_events
-    (at, host, sid, name, path, label, section, extra, ref_host, country, device, likely_bot)
-    VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 'US', 'mobile', ?)`);
+    (at, client_at, host, sid, name, path, label, section, extra, ref_host, country, device, likely_bot)
+    VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, 'US', 'mobile', ?)`);
   const add = (sid, name, opts = {}) => insert.run(
-    opts.at ?? "2026-11-29 12:00:00", opts.host ?? "mobiusintegration.com", sid, name,
+    opts.at ?? "2026-11-29 12:00:00", opts.clientAt ?? "2026-11-29 12:00:00",
+    opts.host ?? "mobiusintegration.com", sid, name,
     opts.path ?? "/", opts.label ?? "", JSON.stringify(opts.extra ?? {}), opts.ref ?? "", opts.bot ?? 0,
   );
   const click = { label: "Get a plan", extra: { kind: "anchor", href: "#setup" } };
-  add("a", "pageview", { ref: "search.example", extra: { utm_source: "newsletter" } });
-  add("a", "expand", { label: "<Dental>" });
-  add("a", "click", click);
-  add("a", "form_start");
-  add("a", "form_submit");
+  add("a", "pageview", { at: "2026-11-30 05:00:00", ref: "search.example", extra: { utm_source: "newsletter" } });
+  add("a", "click", { ...click, clientAt: "2026-11-29 12:00:02" });
+  add("a", "expand", { label: "<Dental>", clientAt: "2026-11-29 12:00:01" });
+  add("a", "form_start", { clientAt: "2026-11-29 12:00:03" });
+  add("a", "form_submit", { clientAt: "2026-11-29 12:00:03" });
   add("a", "scroll", { extra: { depth: 25 } });
   add("a", "scroll", { extra: { depth: 25 } });
   add("a", "chip", { label: "Square", extra: { on: true } });
@@ -38,14 +39,14 @@ test("site traffic aggregates bounded production traffic and renders escaped lab
   add("a", "leave", { extra: { secs: 22 } });
   add("a", "leave", { extra: { secs: 8 } });
   add("b", "pageview");
+  add("b", "expand", { label: "<Dental>", clientAt: "2026-11-29 12:00:01" });
   add("b", "click", click);
-  add("b", "expand", { label: "<Dental>" });
   add("b", "form_start");
   add("b", "leave", { extra: { secs: 10 } });
   add("bot", "pageview", { bot: 1 });
   add("preview", "pageview", { host: "test.mobius-dq3.pages.dev" });
-  add("earlier", "pageview", { at: "2026-11-29 04:59:59", path: "/contact/" });
-  add("outside", "pageview", { at: "2026-10-01 12:00:00" });
+  add("earlier", "pageview", { clientAt: "2026-11-29 04:59:59", path: "/contact/" });
+  add("outside", "pageview", { at: "2026-10-01 12:00:00", clientAt: "2026-10-01 12:00:00" });
 
   const now = new Date("2026-11-29T17:00:00Z");
   const today = await loadSiteTraffic(db, "today", now);
