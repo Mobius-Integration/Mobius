@@ -37,7 +37,7 @@
 
   var fetching = false;
   function flush() {
-    while (queue.length && !fetching) {
+    while (queue.length) {
       var size = Math.min(queue.length, 30), body;
       do {
         body = JSON.stringify({ sid: sid, events: queue.slice(0, size) });
@@ -50,6 +50,7 @@
           continue;
         }
       } catch (_) {}
+      if (fetching) return;
       var pending;
       try {
         pending = fetch("/api/e", { method: "POST", body: body, keepalive: true, credentials: "omit" });

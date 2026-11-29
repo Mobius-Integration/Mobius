@@ -199,14 +199,16 @@ export async function handleOfficeControl(id,env){
 }
 async function retainSiteEvents(db, day) {
  const key = "site_events_retention_day";
- const last = await db.prepare("SELECT value FROM meta WHERE key=?").bind(key).first();
- if (last?.value === day) return;
+ const mark = db.prepare("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(key,day);
  try {
-  await db.prepare("DELETE FROM site_events WHERE at < datetime('now','-180 days')").run();
+  await db.batch([
+   db.prepare("DELETE FROM site_events WHERE at < datetime('now','-180 days') AND NOT EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)").bind(key,day),
+   mark,
+  ]);
  } catch (e) {
   if (!/no such table: site_events/i.test(e?.message || "")) throw e;
+  await mark.run();
  }
- await db.prepare("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(key,day).run();
 }
 export async function pollOffice(env,now=new Date()){
  const {h,min,ymd}=etParts(now);

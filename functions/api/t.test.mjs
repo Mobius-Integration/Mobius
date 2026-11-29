@@ -43,12 +43,31 @@ test("a refused batch stays queued until the next flush accepts it", () => {
   assert.equal(attempts.length, 2);
 });
 
+test("pagehide sends new events by beacon while a keepalive fetch is pending", () => {
+  const beacons = [];
+  let fetches = 0;
+  const { flush, pick, pagehide } = tracker((_, body) => {
+    beacons.push(JSON.parse(body).events);
+    return beacons.length > 1;
+  }, () => {
+    fetches++;
+    return new Promise(() => {});
+  });
+
+  flush();
+  pick("Dentist");
+  pagehide();
+  assert.equal(fetches, 1);
+  assert.equal(beacons.length, 2);
+  assert.deepEqual(beacons[1].map(({ name, label }) => [name, label]), [["industry_pick", "Dentist"]]);
+});
+
 test("a rejected keepalive fetch restores the batch ahead of newer events", async () => {
   const beacons = [];
   let reject, fetches = 0;
   const { flush, pick } = tracker((_, body) => {
     beacons.push(JSON.parse(body).events);
-    return beacons.length > 1;
+    return beacons.length > 2;
   }, (_, options) => {
     fetches++;
     assert.equal(options.keepalive, true);
@@ -59,15 +78,13 @@ test("a rejected keepalive fetch restores the batch ahead of newer events", asyn
   pick("Dentist");
   flush();
   assert.equal(fetches, 1);
-  assert.equal(beacons.length, 1);
+  assert.equal(beacons.length, 2);
+  assert.deepEqual(beacons[1].map(({ name }) => name), ["industry_pick"]);
 
   reject(new TypeError("refused"));
   await Promise.resolve();
-  assert.equal(beacons.length, 1);
+  assert.equal(beacons.length, 2);
   flush();
-  assert.equal(beacons[1].length, 2);
-  assert.deepEqual(beacons[1][0], beacons[0][0]);
-  assert.equal(beacons[1][1].name, "industry_pick");
-  assert.equal(beacons[1][1].label, "Dentist");
+  assert.deepEqual(beacons[2], [...beacons[0], ...beacons[1]]);
   assert.equal(fetches, 1);
 });
