@@ -5,8 +5,6 @@ permalink: /industries/
 description: "See practical quick wins for Tampa Bay restaurants, medical offices, salons, contractors, shops, gyms and real estate teams. Find routine work that could run on its own."
 ---
 
-{# Audiences come from src/_data/audiences.js. The "wins" are typical first projects, not promised results. #}
-
 <section class="section">
   <div class="wrap">
     <p class="eyebrow mb-4">By industry</p>
@@ -16,21 +14,13 @@ description: "See practical quick wins for Tampa Bay restaurants, medical office
   </div>
 </section>
 
-<section class="section pt-0 md:pt-0" aria-label="Business types we serve">
+<section class="section pt-0 md:pt-0" aria-label="Quick wins by industry">
   <div class="wrap">
-    <div class="grid gap-6 md:grid-cols-2">
-      {% for a in audiences %}
-      <details id="{{ a.id }}" class="card scroll-mt-24">
-        <summary class="cursor-pointer text-xl font-medium text-gray-900">{{ a.name }}</summary>
-        <h3 class="mt-5 text-sm font-medium text-gray-900">Work that can run on its own</h3>
-        <ul class="mt-2 space-y-2 text-sm text-gray-800">
-          {% for win in a.wins %}
-          <li class="flex items-start gap-2">{% include "partials/check-icon.njk" %}<span>{{ win }}</span></li>
-          {% endfor %}
-        </ul>
-      </details>
-      {% endfor %}
-    </div>
+    <h2 class="h-section mb-4">Quick wins by industry</h2>
+    <p class="mb-4 text-gray-700">These are examples of useful first steps, not promised results.</p>
+    {% set industryCtaHref = "/free-checkup/" %}
+    {% set industryCtaLabel = "Get my free suggestions" %}
+    {% include "partials/industry-picker.njk" %}
   </div>
 </section>
 
