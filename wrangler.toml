@@ -15,6 +15,12 @@ id = "656311875d054e309f70e5dbb19a26ab"
 binding = "LEAD_ALERT"
 service = "mobius-lead-alert"
 
+# First-party site events share the prospector database with the private board.
+[[d1_databases]]
+binding = "DB"
+database_name = "mobius-prospector"
+database_id = "03234a5b-cf65-40d6-b823-c4aa29381fba"
+
 # functions/_middleware.js sends www and the pages.dev address to this host.
 # Set to "" to switch the redirect off.
 [vars]

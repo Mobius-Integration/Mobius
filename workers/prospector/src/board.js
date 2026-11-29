@@ -26,6 +26,7 @@ import { autoSummary, fillQueue, autoState, metaSet, pauseAuto } from "./outbox.
 import { createWriteup, writeupPdf } from "./writeup.js";
 import { PARTNER_KINDS, isLawFirm } from "./partners.js";
 import { setupDiscord, discordApi, discordSend, saveBotKey } from "./discord.js";
+import { etParts, etToUtc, addDays, sqlTime } from "./outbox-rules.js";
 
 const ROUTE = /^\/ops\/b\/(\d{9,11})\/([A-Za-z0-9_-]{43})(?:\/(studio\/(?:next|done|fail)|builder\/(?:next|update)|office\/(?:cleanup|run)|mark|more|auto|discord|say|tasks|task|writeup|brandkit|texture|kit)(?:\/([A-Za-z0-9_-]{1,80}))?)?\/?$/;
 const num = (v, dflt, min, max) => Math.min(max, Math.max(min, Number.isFinite(parseInt(v, 10)) ? parseInt(v, 10) : dflt));
@@ -133,7 +134,7 @@ export async function handleOps(request, env) {
 
   if (!sub) {
     if (!isGet(request)) return json(405, { ok: false, error: "Use GET." });
-    const page = await boardPage(env, base, platformOf(request.headers.get("user-agent")));
+    const page = await boardPage(env, base, platformOf(request.headers.get("user-agent")), url.searchParams.get("traffic"));
     page.headers.append("Set-Cookie", await deviceCookie(env));
     return page;
   }
@@ -327,6 +328,101 @@ async function loadBoard(env) {
 // ---------------------------------------------------------------------------
 // Rendering
 
+const TRAFFIC_WINDOWS = [["today", "Today"], ["7", "7 days"], ["30", "30 days"]];
+const trafficWindow = (value) => TRAFFIC_WINDOWS.some(([key]) => key === value) ? value : "7";
+const SITE_FILTER = "host = 'mobiusintegration.com' AND likely_bot = 0 AND client_at >= ? AND client_at < ?";
+const SITE_TOTALS = `SELECT COUNT(DISTINCT sid) AS visitors,
+  COUNT(*) FILTER (WHERE name = 'pageview') AS views,
+  COUNT(*) FILTER (WHERE name = 'form_start') AS starts,
+  COUNT(*) FILTER (WHERE name = 'form_submit') AS submits,
+  ROUND(COALESCE(SUM(json_extract(extra, '$.secs')) FILTER (WHERE name = 'leave'), 0) * 1.0 /
+    NULLIF(COUNT(*) FILTER (WHERE name = 'pageview'), 0)) AS avg_secs
+  FROM site_events WHERE ${SITE_FILTER} LIMIT 1`;
+
+export async function siteTrafficTotals(db, from, to) {
+  return db.prepare(SITE_TOTALS).bind(from, to).first();
+}
+
+export async function loadSiteTraffic(db, window, now = new Date()) {
+  const day = etParts(now).ymd;
+  const from = sqlTime(etToUtc(addDays(day, 1 - (Number(trafficWindow(window)) || 1)), 0));
+  const to = sqlTime(etToUtc(addDays(day, 1), 0));
+  const group = (field, where, count = "COUNT(*)") =>
+    `SELECT ${field} AS label, ${count} AS n FROM site_events
+       WHERE ${SITE_FILTER} AND ${where}
+         AND NULLIF(${field}, '') IS NOT NULL
+       GROUP BY 1 ORDER BY n DESC, label LIMIT 15`;
+  const funnel = [
+    "name = 'pageview'", "name = 'expand'",
+    "name = 'click' AND json_extract(extra, '$.kind') = 'anchor' AND json_extract(extra, '$.href') = '#setup'",
+    "name = 'form_start'", "name = 'form_submit'",
+  ].map((condition, i) => `step${i} AS (
+    SELECT h.sid, MIN(h.position) AS position FROM home h
+    ${i ? `JOIN step${i - 1} p ON p.sid = h.sid AND h.position > p.position` : ""}
+    WHERE ${condition} GROUP BY h.sid
+  )`);
+  const queries = [
+    SITE_TOTALS,
+    `SELECT path AS label, COUNT(*) AS n, COUNT(DISTINCT sid) AS visitors FROM site_events
+      WHERE ${SITE_FILTER} AND name = 'pageview' GROUP BY path ORDER BY n DESC, path LIMIT 15`,
+    group("ref_host", "name = 'pageview'"),
+    group("json_extract(extra, '$.utm_source')", "name = 'pageview'"),
+    group("device", "name = 'pageview'", "COUNT(DISTINCT sid)"),
+    group("country", "name = 'pageview'", "COUNT(DISTINCT sid)"),
+    group("site_events.label", "name = 'expand'"),
+    `SELECT label, COALESCE(json_extract(extra, '$.kind'), '') AS kind, COUNT(*) AS n FROM site_events
+      WHERE ${SITE_FILTER} AND name = 'click' AND label <> ''
+      GROUP BY label, kind ORDER BY n DESC, label, kind LIMIT 15`,
+    group("site_events.label", "name = 'industry_pick'"),
+    group("site_events.label", "name = 'chip' AND json_extract(extra, '$.on') = 1"),
+    `WITH home AS MATERIALIZED (
+      SELECT sid, name, extra, ROW_NUMBER() OVER (PARTITION BY sid ORDER BY client_at, id) AS position
+      FROM site_events WHERE ${SITE_FILTER} AND path = '/'
+    ), ${funnel.join(", ")}
+    SELECT ${funnel.map((_, i) => `(SELECT COUNT(*) FROM step${i}) AS s${i}`).join(", ")} LIMIT 1`,
+    `SELECT json_extract(extra, '$.depth') AS depth, COUNT(DISTINCT sid) AS n FROM site_events
+      WHERE ${SITE_FILTER} AND path = '/' AND name = 'scroll' AND depth IN (25, 50, 75, 100)
+      GROUP BY depth ORDER BY depth LIMIT 4`,
+  ];
+  const [totals, pages, referrers, sources, devices, countries, expands, clicks, industries, chips, steps, scroll] =
+    (await db.batch(queries.map((sql) => db.prepare(sql).bind(from, to)))).map((reply) => reply.results);
+  return { totals: totals[0], pages, referrers, sources, devices, countries, expands, clicks, industries, chips, steps: steps[0], scroll };
+}
+
+export function renderSiteTraffic(data, window, base) {
+  const ranges = TRAFFIC_WINDOWS.map(([key, label]) =>
+    `<a class="btn ${key === window ? "primary" : ""}" href="${esc(base)}?traffic=${key}#site-traffic"${key === window ? ' aria-current="true"' : ""}>${label}</a>`).join("");
+  const start = `<section class="panel traffic" aria-labelledby="h-traffic"><h2 id="h-traffic">Site traffic</h2>
+<nav class="row" aria-label="Site traffic date range">${ranges}</nav>`;
+  if (!data) return `${start}<p class="empty">Site traffic is unavailable.</p></section>`;
+  if (!data.totals.visitors) return `${start}<p class="empty">No site traffic in this date range.</p></section>`;
+  const table = (caption, headers, rows) => `<div class="tablewrap"><table><caption>${caption}</caption>
+<thead><tr>${headers.map((label) => `<th scope="col">${label}</th>`).join("")}</tr></thead>
+<tbody>${rows.map(([label, ...cells]) => `<tr><th scope="row">${esc(label)}</th>${cells.map((cell) => `<td>${esc(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  const counts = (caption, headers, rows) => table(caption, headers, rows.map((row) => [row.label, row.n]));
+  const { totals } = data;
+  const tiles = [
+    ["Visitors", totals.visitors], ["Page views", totals.views], ["Form starts", totals.starts],
+    ["Form submits", totals.submits], ["Avg seconds on page", totals.avg_secs ?? "—"],
+  ];
+  return `${start}<dl class="traffic-tiles">${tiles.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>
+<div class="traffic-tables">
+${table("Top pages", ["Page", "Views", "Visitors"], data.pages.map((row) => [row.label, row.n, row.visitors]))}
+${counts("Top referrer hosts", ["Host", "Views"], data.referrers)}
+${counts("Top UTM sources", ["Source", "Views"], data.sources)}
+${counts("Devices", ["Device", "Visitors"], data.devices)}
+${counts("Countries", ["Country", "Visitors"], data.countries)}
+${counts("Expandables", ["Label", "Opens"], data.expands)}
+${table("Top clicks", ["Label", "Kind", "Clicks"], data.clicks.map((row) => [row.label, row.kind || "—", row.n]))}
+${counts("Industry picks", ["Industry", "Picks"], data.industries)}
+${counts("Tool chips ticked", ["Tool", "Ticks"], data.chips)}
+${table("Homepage funnel", ["Step", "Visitors"], ["Visited", "Opened an expandable", "Clicked a #setup CTA", "Started a form", "Submitted a form"]
+    .map((label, i) => [label, data.steps[`s${i}`]]))}
+${table("Homepage scroll depth", ["Depth", "Visitors"], [25, 50, 75, 100]
+    .map((depth) => [`${depth}%`, data.scroll.find((row) => row.depth === depth)?.n ?? 0]))}
+</div></section>`;
+}
+
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 function contactLine(r) {
@@ -457,8 +553,11 @@ ${s.paused && s.reason ? `<p class="note">${esc(s.reason)}</p>` : ""}
 <p class="muted">Weekdays 9:30 AM to 3:30 PM Eastern, from your mario@ mailbox. Today's limit is ${s.cap} (it rises slowly while the mailbox builds a sending history).</p></section>`;
 }
 
-async function boardPage(env, base, platform) {
-  const [{ ready: readyAll, done, stats, writeups, replies, results }, sum] = await Promise.all([loadBoard(env), autoSummary(env)]);
+async function boardPage(env, base, platform, range) {
+  const window = trafficWindow(range);
+  const [{ ready: readyAll, done, stats, writeups, replies, results }, sum, traffic] = await Promise.all([
+    loadBoard(env), autoSummary(env), loadSiteTraffic(env.DB, window).catch(() => null),
+  ]);
   const ctx = { base, writeups, replies };
   const queued = readyAll.filter((r) => r.auto_state === "queued").sort((a, b) => String(a.send_at).localeCompare(String(b.send_at)));
   const ready = readyAll.filter((r) => r.auto_state !== "queued");
@@ -479,7 +578,7 @@ async function boardPage(env, base, platform) {
 ${env.DISCORD_APP_ID && env.DISCORD_PUBLIC_KEY ? `<div class="row"><label for="discord-key">Discord bot key</label><input id="discord-key" type="password" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="discord-key-save">Save key</button></div><div class="row"><label for="discord-guild">Discord server ID</label><input id="discord-guild" inputmode="numeric" autocomplete="off"><button type="button" class="btn" id="discord-setup">Set up Discord</button></div>` : ""}
 </header>
 <nav class="tabs" role="tablist" aria-label="Board sections">
-${[["today","Today",0], ["need-you","Need you",needYou.length], ["replies","Replies",replyCount], ["outreach","Outreach",0], ["prospects","Prospects",0], ["results","Results",0], ["how","How it works",0]].map(([id,label,count]) => `<button class="tab" id="tab-${id}" role="tab" aria-selected="false" aria-controls="panel-${id}" tabindex="-1" data-tab="${id}">${label}${count ? ` <span class="tab-count">${count}</span>` : ""}</button>`).join("")}
+${[["today","Today",0], ["need-you","Need you",needYou.length], ["replies","Replies",replyCount], ["outreach","Outreach",0], ["prospects","Prospects",0], ["results","Results",0], ["site-traffic","Site traffic",0], ["how","How it works",0]].map(([id,label,count]) => `<button class="tab" id="tab-${id}" role="tab" aria-selected="false" aria-controls="panel-${id}" tabindex="-1" data-tab="${id}">${label}${count ? ` <span class="tab-count">${count}</span>` : ""}</button>`).join("")}
 </nav>
 <div class="tab-panel" id="panel-today" role="tabpanel" aria-labelledby="tab-today">${autoPanel(sum)}
 ${queued.length ? `<section aria-labelledby="h-queued"><h2 id="h-queued">Sending automatically</h2><p class="muted">These go out by themselves at the time shown, after a fresh look at their site. Tap Cancel this send to take one back.</p>${queued.map((r) => card(r, env, platform, ctx)).join("\n")}</section>` : `<p class="empty">Nothing is scheduled to send right now.</p>`}</div>
@@ -488,6 +587,7 @@ ${queued.length ? `<section aria-labelledby="h-queued"><h2 id="h-queued">Sending
 <div class="tab-panel" id="panel-outreach" role="tabpanel" aria-labelledby="tab-outreach">${autoPanel(sum)}<section aria-labelledby="h-outreach"><h2 id="h-outreach">Outreach and follow-ups</h2>${outreachDone.length ? outreachDone.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">No completed outreach in the last 30 days.</p>`}</section></div>
 <div class="tab-panel" id="panel-prospects" role="tabpanel" aria-labelledby="tab-prospects"><section aria-labelledby="h-prospects"><h2 id="h-prospects">Prospects and partners</h2>${prospects.length ? prospects.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">No prospects are ready. Use Get ${size} more to look for checked businesses.</p>`}</section></div>
 <div class="tab-panel" id="panel-results" role="tabpanel" aria-labelledby="tab-results">${resultsPanel(results) || `<p class="empty">Results will appear after emails are sent.</p>`}</div>
+<div class="tab-panel" id="panel-site-traffic" role="tabpanel" aria-labelledby="tab-site-traffic">${renderSiteTraffic(traffic, window, base)}</div>
 <div class="tab-panel" id="panel-how" role="tabpanel" aria-labelledby="tab-how"><footer class="how"><h2>How this works</h2><ul>
 <li><strong>Auto-send</strong> emails every business that has an email address on its own website, a person's own address (jane@) ahead of a shared one (info@): first emails on weekday mornings from 9:30 AM Eastern (all before noon on the day before a holiday), up to two every 15 minutes, from your mario@ mailbox, a few a day at first. Before each one it looks at their site again, and if a finding is gone or the site doesn't load, it holds the email for you instead. A nudge follows on day 4 and a last note a week later, as replies in the same email thread. A reply, a bounce or a STOP ends everything for that business, and every email is in your Gmail Sent folder.</li>
 <li><strong>When someone replies</strong>, a draft answer appears in that Gmail thread within about 15 minutes, and you get an email about it. If they want the write-up the first email offered, it's made in a real browser (screenshots, an example of each finding outlined in red) and attached as a PDF. Nothing is sent until you read the draft and tap Send. <strong>Make write-up (PDF)</strong> on any card makes one by hand, for a call or a walk-in.</li>
@@ -695,6 +795,11 @@ a{color:var(--brand)}
 .tablewrap th,.tablewrap td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right}
 .tablewrap th[scope=row],.tablewrap thead th:first-child{text-align:left}
 .tablewrap thead th{color:var(--muted);font-weight:600}
+.traffic-tiles,.traffic-tables{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:12px}
+.traffic-tiles{grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr))}
+.traffic-tiles div{border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+.traffic-tiles dd{margin:0;font-size:1.5rem;font-weight:700}
+.traffic .tablewrap table{min-width:0;overflow-wrap:anywhere}
 .how{margin-top:40px;color:var(--muted)}
 .how h2{color:var(--ink)}
 .how li{margin:6px 0}

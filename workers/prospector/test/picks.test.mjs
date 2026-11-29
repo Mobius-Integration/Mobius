@@ -19,7 +19,7 @@ function fixture(t, { beforeMigration = false } = {}) {
   const sqlite = new DatabaseSync(":memory:");
   t.after(() => sqlite.close());
   const migrate = (file) => sqlite.exec(readFileSync(new URL(file, migrations), "utf8"));
-  for (const file of migrationNames.slice(0, beforeMigration ? -1 : undefined)) migrate(file);
+  for (const file of migrationNames.slice(0, beforeMigration ? migrationNames.indexOf("0016_picks.sql") : undefined)) migrate(file);
   const queries = [];
   const DB = {
     prepare(sql) {

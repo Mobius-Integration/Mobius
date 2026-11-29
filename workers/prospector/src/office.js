@@ -1,6 +1,7 @@
 import { discordApi } from "./discord.js";
 import { autoSummary } from "./outbox.js";
-import { etToUtc, addDays, sqlTime } from "./outbox-rules.js";
+import { etParts, etToUtc, addDays, sqlTime } from "./outbox-rules.js";
+import { siteTrafficTotals } from "./board.js";
 import { readBrief, modelText } from "./studio.js";
 import { galleryMockup, postGallery, MOCKUP_MAX } from "./gallery.js";
 import { callAgent } from "./agent.js";
@@ -83,13 +84,15 @@ export function officeSlot(date=new Date()){
  const d=new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"}).format(date);
  return `${d} ${String(hour).padStart(2,"0")}`;
 }
-export function eveningSummaryText({made=[],proposals=[],builder=[],held=[],replies=[],outreach={}}={}) {
+export function eveningSummaryText({made=[],proposals=[],builder=[],held=[],replies=[],outreach={},site=null}={}) {
  const lines=[];
  if(made.length) lines.push(`Made today: ${made.length} #gallery post${made.length===1?"":"s"}`, ...made.slice(0,6).map(x=>`${String(x.caption||"Gallery post").split("\n")[0].replace(/\*\*/g,"").slice(0,100)} — https://discord.com/channels/${x.guild}/${x.channel_id}/${x.message_id}`));
  if(proposals.length||builder.length||held.length||replies.length){lines.push("Needs your tap:");for(const p of proposals)lines.push(`Proposal: ${p.title} https://discord.com/channels/${p.guild}/${p.channel_id}/${p.thread_id}`);for(const x of builder)lines.push(`Builder review: ${x.title}`);for(const x of held)lines.push(`Held email: ${x}`);for(const x of replies)lines.push(`Reply draft: ${x}`);}
  const counts=[`first emails ${outreach.first||0}`,`follow-ups ${outreach.follow||0}`,`human clicks ${outreach.clicks||0}`,`replies ${outreach.replies||0}`,`bounces ${outreach.bounces||0}`];
  if(counts.some((x,i)=>Number(Object.values(outreach)[i])>0))lines.push(`Outreach today: ${counts.join(" · ")}`);
- return (lines.length?lines.join("\n"):"Nothing new today.").slice(0,1899);
+ const siteLine=site?`Site: ${site.visitors} visitors, ${site.views} page views, ${site.starts} form starts, ${site.submits} submits (today)`:"";
+ if(!siteLine)return (lines.length?lines.join("\n"):"Nothing new today.").slice(0,1899);
+ return lines.length?lines.join("\n").slice(0,1898-siteLine.length)+"\n"+siteLine:siteLine;
 }
 const nyDay=(d)=>new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"}).format(d);
 export async function postEveningSummary(env,now=new Date()) {
@@ -106,14 +109,15 @@ export async function postEveningSummary(env,now=new Date()) {
  ]);
  const guild=c.guild_id||c.guild||"@me", links=gallery.results||[], props=(proposals.results||[]).map(p=>({...p,guild,channel_id:c.channels.tasks}));
  const from=sqlTime(etToUtc(day,0,0)),to=sqlTime(etToUtc(addDays(day,1),0,0));
- const [first,touch,reply,bounce,clicks]=await Promise.all([
+ const [first,touch,reply,bounce,clicks,site]=await Promise.all([
   env.DB.prepare("SELECT COUNT(*) AS n FROM outreach WHERE sent_via='auto' AND sent_at>=? AND sent_at<?").bind(from,to).first(),
   env.DB.prepare("SELECT COUNT(*) AS n FROM touches WHERE state='sent' AND sent_at>=? AND sent_at<?").bind(from,to).first(),
   env.DB.prepare("SELECT COUNT(*) AS n FROM replies WHERE received_at>=? AND received_at<?").bind(from,to).first(),
   env.DB.prepare("SELECT COUNT(*) AS n FROM outreach WHERE bounced_at IS NOT NULL AND bounced_at>=? AND bounced_at<?").bind(from,to).first(),
-  env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE likely_bot=0 AND clicked_at>=? AND clicked_at<?").bind(from,to).first()
+  env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE likely_bot=0 AND clicked_at>=? AND clicked_at<?").bind(from,to).first(),
+  siteTrafficTotals(env.DB,from,to).catch(()=>null)
  ]);
- const text=eveningSummaryText({made:links.map(x=>({...x,guild})),proposals:props,builder:builder.results||[],held:(held.results||[]).map(x=>x.label),replies:(replies.results||[]).map(x=>x.label),outreach:{first:first?.n||0,follow:touch?.n||0,clicks:clicks?.n||0,replies:reply?.n||0,bounces:bounce?.n||0}});
+ const text=eveningSummaryText({made:links.map(x=>({...x,guild})),proposals:props,builder:builder.results||[],held:(held.results||[]).map(x=>x.label),replies:(replies.results||[]).map(x=>x.label),outreach:{first:first?.n||0,follow:touch?.n||0,clicks:clicks?.n||0,replies:reply?.n||0,bounces:bounce?.n||0},site});
  const {discordSend}=await import("./discord.js");const summary=await discordSend(env,"hq",{content:text});try{const {postLibrarySummary}=await import("./library.js");await postLibrarySummary(env,c.channels.hq);}catch(e){console.error("prospector: ready-to-post list failed:",e?.message||"unknown error");}if(summary?.id)await env.DB.prepare("INSERT INTO meta(key,value) VALUES('office_evening_summary_message',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(summary.id).run();
  await env.DB.prepare("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(key,day).run();return true;
 }
@@ -193,11 +197,31 @@ export async function handleOfficeControl(id,env){
  if(id==="office:resume"){await env.DB.prepare("DELETE FROM meta WHERE key='office_paused'").run();return {type:7,data:{content:"The office is running again.",components:[]}};}
  const r=await startOfficeRun(env,{manual:true});return r.ok?{type:7,data:{content:"Standup started.",components:[]}}:{type:4,data:{content:`Couldn't start a standup: ${r.reason}.`,flags:64}};
 }
-export async function pollOffice(env){
- try { await postEveningSummary(env); } catch (e) { console.error("prospector: evening summary failed:",e?.message||"unknown error"); }
+async function retainSiteEvents(db, day) {
+ const key = "site_events_retention_day";
+ // Cheap read first, so ticks after the day's run skip the write batch. The SQL guard below still covers overlapping ticks.
+ if ((await db.prepare("SELECT value FROM meta WHERE key=?").bind(key).first())?.value === day) return;
+ const mark = db.prepare("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(key,day);
+ try {
+  await db.batch([
+   db.prepare("DELETE FROM site_events WHERE at < datetime('now','-180 days') AND NOT EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)").bind(key,day),
+   mark,
+  ]);
+ } catch (e) {
+  if (!/no such table: site_events/i.test(e?.message || "")) throw e;
+  await mark.run();
+ }
+}
+export async function pollOffice(env,now=new Date()){
+ const {h,min,ymd}=etParts(now);
+ if(h*60+min>=21*60+30){
+  try { await retainSiteEvents(env.DB,ymd); }
+  catch { console.error("prospector: site event retention failed"); }
+ }
+ try { await postEveningSummary(env,now); } catch (e) { console.error("prospector: evening summary failed:",e?.message||"unknown error"); }
  const stale=await env.DB.prepare("SELECT id,thread_id FROM office_runs WHERE state='active' AND created_at < datetime('now','-45 minutes')").all();
  for(const r of stale.results||[]){await env.DB.prepare("UPDATE office_runs SET state='failed',summary='Standup stalled and was closed.',done_at=datetime('now') WHERE id=?").bind(r.id).run();await env.DB.prepare("UPDATE studio_turns SET state='fallback',note='run closed' WHERE kind='office' AND run_id=? AND state IN ('pending','claimed')").bind(r.id).run();try{await postAgent(env,r.thread_id,"chief","This standup stalled and was closed. The next one starts on schedule.");}catch{}}
- const slot=officeSlot();if(slot)await startOfficeRun(env);const active=await env.DB.prepare("SELECT id,thread_id FROM office_runs WHERE state='active'").first();if(!active)return;const c=await cfg(env);const msgs=await discordApi(env,`/channels/${active.thread_id}/messages?limit=50`);const latest=(msgs||[]).filter(m=>!m.author?.bot&&c.admins?.includes(String(m.author?.id))).sort((a,b)=>BigInt(a.id)>BigInt(b.id)?-1:1)[0];if(latest){const old=await env.DB.prepare("SELECT value FROM meta WHERE key='office_last_mario'").first();if(old?.value!==latest.id){await env.DB.prepare("INSERT INTO meta(key,value) VALUES('office_last_mario',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(latest.id).run();const say=String(latest.content||"").slice(0,1500);const pending=await env.DB.prepare("SELECT id,prompt FROM studio_turns WHERE kind='office' AND run_id=? AND state='pending' ORDER BY id LIMIT 1").bind(active.id).first();if(pending){await env.DB.prepare("UPDATE studio_turns SET prompt=? WHERE id=?").bind(`Mario said (top priority; address directly): ${say}\n\n${pending.prompt}`,pending.id).run();}else await env.DB.prepare("INSERT INTO meta(key,value) VALUES('office_mario_pending',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(say).run();}}
+ const slot=officeSlot(now);if(slot)await startOfficeRun(env);const active=await env.DB.prepare("SELECT id,thread_id FROM office_runs WHERE state='active'").first();if(!active)return;const c=await cfg(env);const msgs=await discordApi(env,`/channels/${active.thread_id}/messages?limit=50`);const latest=(msgs||[]).filter(m=>!m.author?.bot&&c.admins?.includes(String(m.author?.id))).sort((a,b)=>BigInt(a.id)>BigInt(b.id)?-1:1)[0];if(latest){const old=await env.DB.prepare("SELECT value FROM meta WHERE key='office_last_mario'").first();if(old?.value!==latest.id){await env.DB.prepare("INSERT INTO meta(key,value) VALUES('office_last_mario',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(latest.id).run();const say=String(latest.content||"").slice(0,1500);const pending=await env.DB.prepare("SELECT id,prompt FROM studio_turns WHERE kind='office' AND run_id=? AND state='pending' ORDER BY id LIMIT 1").bind(active.id).first();if(pending){await env.DB.prepare("UPDATE studio_turns SET prompt=? WHERE id=?").bind(`Mario said (top priority; address directly): ${say}\n\n${pending.prompt}`,pending.id).run();}else await env.DB.prepare("INSERT INTO meta(key,value) VALUES('office_mario_pending',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(say).run();}}
 }
 
 // Deletes the threads and starter messages of manual test runs (slot manual:...) from #office. The pinned controls stay.
