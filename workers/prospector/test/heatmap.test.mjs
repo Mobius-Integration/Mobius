@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { handleOps, loadSiteTraffic, renderSiteTraffic } from "../src/board.js";
 import { boardPath } from "../src/tokens.js";
-import { heatmapOptions, heatmapPaths, loadHeatmap, scrollBands } from "../src/heatmap.js";
+import { heatmapOptions, heatmapPaths, loadHeatmap, renderHeatmap, scrollBands, summarizeClicks } from "../src/heatmap.js";
 
 function fixture(t) {
   const raw = new DatabaseSync(":memory:");
@@ -98,4 +98,34 @@ test("heatmap routes require signed links and enable same-origin framing on the 
   for (const path of ["//elsewhere.example", "/\\elsewhere.example", "/ops/link", "/a/../api/e", "/a%2fb"]) {
     assert.equal(heatmapOptions(new URLSearchParams({ path })).path, "/");
   }
+});
+
+test("heatmap text summary names the top regions, their main element and repeated-click spots", () => {
+  const at = (x, y, sel, rage = false) => ({ x, y, sel, rage });
+  const locations = [
+    ...Array.from({ length: 4 }, () => at(200, 50, "a.btn")),
+    at(210, 60, "p"),
+    ...Array.from({ length: 2 }, () => at(10, 950, "footer>a", true)),
+    at(390, 500, "main#home"),
+    at(NaN, 10, "ignored"),
+    at(5, 5, ""),
+    at(80, 400, "html:nth-of-type(0)"),
+    at(300, 999, "a.cta"),
+  ];
+  const { spots, rage } = summarizeClicks(locations, 390, 1000);
+  assert.deepEqual(spots, [
+    { region: "top third, centre", n: 5, sel: "a.btn" },
+    { region: "bottom third, left", n: 2, sel: "footer>a" },
+    { region: "bottom third, right", n: 1, sel: "a.cta" },
+    { region: "middle third, left", n: 1, sel: "html:nth-of-type(0)" },
+    { region: "middle third, right", n: 1, sel: "main#home" },
+  ]);
+  assert.deepEqual(rage, [{ region: "bottom third, left", n: 2 }]);
+  assert.deepEqual(summarizeClicks([], 390, 1000), { spots: [], rage: [] });
+
+  const page = renderHeatmap("/ops/b/test", heatmapOptions(new URLSearchParams("w=s")), ["/"]);
+  assert.match(page.body, /<canvas id="heat-layer" aria-hidden="true"/);
+  assert.match(page.body, /<ul id="heat-text">/);
+  assert.match(page.script, /^const summarizeClicks = function summarizeClicks\(/);
+  assert.doesNotThrow(() => new Function(page.script));
 });

@@ -50,6 +50,33 @@ export function scrollBands(histogram) {
   return { views, bands, half };
 }
 
+// Plain-text reading of the click map for people who can't see the canvas. It runs in the viewer page
+// too (serialized into its script), so it must stay self-contained.
+export function summarizeClicks(locations, width, height) {
+  const rows = ["top third", "middle third", "bottom third"];
+  const cols = ["left", "centre", "right"];
+  const regions = new Map();
+  for (const { x, y, sel, rage } of locations) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const row = rows[Math.min(2, Math.max(0, Math.floor(3 * y / Math.max(1, height))))];
+    const col = cols[Math.min(2, Math.max(0, Math.floor(3 * x / Math.max(1, width))))];
+    const name = `${row}, ${col}`;
+    if (!regions.has(name)) regions.set(name, { region: name, n: 0, rage: 0, sels: new Map() });
+    const region = regions.get(name);
+    region.n++;
+    if (rage) region.rage++;
+    if (sel) region.sels.set(sel, (region.sels.get(sel) || 0) + 1);
+  }
+  const top = (region) => [...region.sels].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))[0]?.[0] || "";
+  const all = [...regions.values()];
+  return {
+    spots: all.sort((a, b) => b.n - a.n || (a.region < b.region ? -1 : 1)).slice(0, 5)
+      .map((region) => ({ region: region.region, n: region.n, sel: top(region) })),
+    rage: all.filter((region) => region.rage).sort((a, b) => b.rage - a.rage || (a.region < b.region ? -1 : 1))
+      .map((region) => ({ region: region.region, n: region.rage })),
+  };
+}
+
 export async function loadHeatmap(db, { path, width, days }, now = new Date()) {
   const filter = `path = ? AND ${PERIOD} AND ${PRODUCTION} AND ${WIDTH} = ?`;
   const queries = [
@@ -81,7 +108,7 @@ export function renderHeatmap(base, options, paths) {
     title: "Site heatmap",
     frame: true,
     styles: HEATMAP_CSS,
-    script: `(${runViewer.toString()})();`,
+    script: `const summarizeClicks = ${summarizeClicks.toString()};\n(${runViewer.toString()})();`,
     body: `<main class="wrap heatmap" data-source="${esc(base)}/heatmap.json?${esc(query)}" data-mode="${mode}" data-screen="${screen.toLowerCase()}" data-days="${days}">
 <a href="${esc(base)}#site-traffic">Back to Site traffic</a>
 <h1>Site heatmap</h1>
@@ -111,6 +138,10 @@ export function renderHeatmap(base, options, paths) {
       : `<ol id="heat-list"></ol>`}
   </section>
 </div>
+<section class="panel heat-text" aria-labelledby="heat-text-heading">
+  <h2 id="heat-text-heading">Text summary of the map</h2>
+  <ul id="heat-text"><li>Loading…</li></ul>
+</section>
 <p id="heat-preview-error" class="muted" role="status" hidden>The live page preview is unavailable.</p>
 </main>`,
   };
@@ -131,6 +162,8 @@ const HEATMAP_CSS = `
 .heat-marker{position:absolute;right:0;max-width:100%;transform:translateY(-100%);padding:2px 8px;background:#111827;color:#fff;font-size:13px;font-weight:700}
 .heat-marker.half{width:100%;border-bottom:2px solid #fff;box-shadow:0 1px #111827;background:transparent;display:flex;justify-content:flex-start}
 .heat-marker.half span{background:#111827;padding:1px 6px}
+.heat-text{margin-top:16px}
+.heat-text li{margin-bottom:4px;overflow-wrap:anywhere}
 .heat-results p{margin:6px 0 10px}
 .heat-results ol,.heat-results ul{margin:8px 0;padding-left:24px}
 .heat-results li{margin-bottom:4px;overflow-wrap:anywhere}
@@ -150,6 +183,7 @@ function runViewer() {
   const note = document.getElementById("heat-note");
   const key = document.getElementById("heat-key");
   const list = document.getElementById("heat-list");
+  const text = document.getElementById("heat-text");
   const width = Number(frame.width);
   stage.style.maxWidth = `${width}px`;
   const scroll = root.dataset.mode === "scroll";
@@ -161,9 +195,10 @@ function runViewer() {
       if (!rects.has(p.sel)) {
         let rect;
         try {
-          const matches = frameDoc.querySelectorAll(p.sel);
+          // t.js sends "html:nth-of-type(0)" when it can't build a selector; that never matches, so use x/y.
+          const matches = typeof p.sel === "string" && p.sel ? frameDoc.querySelectorAll(p.sel) : [];
           if (matches.length === 1) rect = matches[0].getBoundingClientRect();
-        } catch { /* a selector from an older page may no longer resolve */ }
+        } catch { /* a selector from an older page may no longer resolve, or not parse */ }
         rects.set(p.sel, rect?.width && rect?.height ? rect : null);
       }
       const rect = rects.get(p.sel);
@@ -171,8 +206,10 @@ function runViewer() {
         x: rect ? rect.left + rect.width * p.rx / 1000 : p.x + (width === 1440 ? (width - p.vw) / 2 : 0),
         y: rect ? rect.top + rect.height * p.ry / 1000 : p.y,
         rage: p.rage,
+        sel: p.sel,
       };
     });
+    writeClickText(locations, height);
     const radius = 32;
     const stamp = document.createElement("canvas");
     stamp.width = stamp.height = radius * 2;
@@ -254,7 +291,9 @@ function runViewer() {
     if (scroll) {
       const { views, bands, half } = data.scroll;
       note.textContent = views ? `Scroll depth recorded for ${views} page views.` : "No scroll depth recorded yet.";
-      if (!views) return;
+      if (!views) return writeText(["No scroll depth recorded for this page, screen size and date range."]);
+      const share = (depth) => bands.find((band) => band.depth === depth)?.share ?? 0;
+      writeText([25, 50, 75, 100].map((depth) => `${share(depth)}% of ${views} measured views reached ${depth}% of the page`));
       key.hidden = false;
       key.textContent = `At least half of measured views reached ${half}% of the page.`;
       document.getElementById("heat-depths").hidden = false;
@@ -267,6 +306,9 @@ function runViewer() {
       marker(half, "Half reached here", true);
     } else {
       note.textContent = `${data.dead} click${data.dead === 1 ? "" : "s"} not on a link or button`;
+      // Until the live preview loads (or if it never does), place clicks by their recorded page position.
+      const raw = data.points.map((p) => ({ x: p.x, y: p.y, rage: p.rage, sel: p.sel }));
+      writeClickText(raw, Math.max(1, ...raw.map((p) => p.y + 1)));
       if (data.clicks) {
         key.hidden = false;
         key.textContent = "Red rings mark repeated clicks.";
@@ -281,6 +323,27 @@ function runViewer() {
         list.append(li);
       }
     }
+  }
+
+  function writeText(lines) {
+    text.replaceChildren(...lines.map((line) => {
+      const li = document.createElement("li");
+      li.textContent = line;
+      return li;
+    }));
+  }
+
+  function writeClickText(locations, height) {
+    if (!locations.length) return writeText(["No clicks recorded for this page, screen size and date range."]);
+    const { spots, rage } = summarizeClicks(locations, width, height);
+    const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+    writeText([
+      ...spots.map(({ region, n, sel }) => `${region}: ${plural(n, "click")}${sel ? `, mostly on ${sel}` : ""}`),
+      ...(rage.length
+        ? rage.map(({ region, n }) => `Repeated clicks, ${region}: ${plural(n, "burst")}`)
+        : ["No repeated-click bursts."]),
+      ...(data.clicks > locations.length ? [`Based on the latest ${locations.length} clicks.`] : []),
+    ]);
   }
 
   function marker(depth, label, half = false) {

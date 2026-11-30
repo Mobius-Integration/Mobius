@@ -238,17 +238,32 @@
       visible = total;
       since = null;
     }
-    if (!sentReach) {
-      measureReach(doc.documentElement.scrollHeight);
-      // Use the opening width so reach and pageview stay in the same bucket across a resize.
-      add("reach", { pct: Math.round(maxReach), vw: viewWidth });
-      sentReach = true;
-    }
     flush();
   }
   function show() { if (since === null && !doc.hidden) since = performance.now(); }
+  // Reach is the deepest point of the whole view, so it goes out once, when the page is finally left.
+  function sendReach() {
+    if (sentReach) return;
+    measureReach(doc.documentElement.scrollHeight);
+    // Use the opening width so reach and pageview stay in the same bucket across a resize.
+    add("reach", { pct: Math.round(maxReach), vw: viewWidth });
+    sentReach = true;
+  }
   doc.addEventListener("visibilitychange", function () { if (doc.hidden) hide(); else show(); });
-  window.addEventListener("pagehide", hide);
-  window.addEventListener("pageshow", show);
+  window.addEventListener("pagehide", function () { sendReach(); hide(); });
+  window.addEventListener("pageshow", function (e) {
+    if (e.persisted) {
+      // Restored from the back/forward cache: other pages may have used the session's caps meanwhile,
+      // and this restored view reports its own reach when it is left again.
+      try {
+        count = Number(sessionStorage.getItem("mbx_events")) || 0;
+        heatClicks = Number(sessionStorage.getItem("mbx_heat_clicks")) || 0;
+      } catch (_) {}
+      sentReach = false;
+      maxReach = 0;
+      measureReach(doc.documentElement.scrollHeight);
+    }
+    show();
+  });
   setInterval(flush, 10000);
 })();
