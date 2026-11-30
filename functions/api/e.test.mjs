@@ -75,6 +75,36 @@ test("stores valid client times and falls back to server time for invalid timest
   ]);
 });
 
+test("stores structural heatmap events without labels, typed values or IP addresses", async () => {
+  const { send, body, batches } = setup();
+  const click = { name: "hm_click", path: "/", sel: "section#intro>p.copy:nth-of-type(2)",
+    rx: 100.9, ry: 900, x: 70, y: 80, vw: 639, dh: 2500, rage: true, linkButton: false };
+  body.events = [
+    { ...click, label: "private", section: "private", value: "private", ip: "203.0.113.42" },
+    { ...click, rx: -2, ry: 1100, x: 100001, y: -100, vw: 6000, dh: 200001, rage: false, linkButton: true },
+    { name: "reach", path: "/", pct: 55.8, vw: 640, label: "private", section: "private" },
+    { name: "reach", path: "/", pct: 101, vw: 1024 },
+    { name: "reach", path: "/", pct: -3, vw: 0 },
+    ...["", "a[href]", "p,div", "<div>", "# café", "a".repeat(201)].map((sel) => ({ ...click, sel })),
+    { ...click, rage: "true" },
+    { name: "reach", pct: "50", vw: 820 },
+  ];
+  assert.equal((await send({ headers: { "CF-Connecting-IP": "203.0.113.42" } })).status, 204);
+  const [rows] = batches;
+  assert.deepEqual(rows.map((row) => row.slice(2, 6)), [
+    ["hm_click", "/", "", ""], ["hm_click", "/", "", ""],
+    ["reach", "/", "", ""], ["reach", "/", "", ""], ["reach", "/", "", ""],
+  ]);
+  assert.deepEqual(rows.map((row) => JSON.parse(row[6])), [
+    { sel: click.sel, rx: 100, ry: 900, x: 70, y: 80, vw: 639, dh: 2500, rage: true, linkButton: false, width: "s" },
+    { sel: click.sel, rx: 0, ry: 1000, x: 100000, y: 0, vw: 5000, dh: 200000, rage: false, linkButton: true, width: "l" },
+    { pct: 55, vw: 640, width: "m" },
+    { pct: 100, vw: 1024, width: "l" },
+    { pct: 0, vw: 200, width: "s" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(rows), /203\.0\.113\.42|private/);
+});
+
 test("accepts an allowed Origin or Referer and records the request host", async () => {
   const { send, batches } = setup();
   const url = "https://preview.mobius-dq3.pages.dev/api/e";

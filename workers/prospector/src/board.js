@@ -27,8 +27,9 @@ import { createWriteup, writeupPdf } from "./writeup.js";
 import { PARTNER_KINDS, isLawFirm } from "./partners.js";
 import { setupDiscord, discordApi, discordSend, saveBotKey } from "./discord.js";
 import { etParts, etToUtc, addDays, sqlTime } from "./outbox-rules.js";
+import { heatmapOptions, heatmapPaths, isHeatmapPath, loadHeatmap, renderHeatmap } from "./heatmap.js";
 
-const ROUTE = /^\/ops\/b\/(\d{9,11})\/([A-Za-z0-9_-]{43})(?:\/(studio\/(?:next|done|fail)|builder\/(?:next|update)|office\/(?:cleanup|run)|mark|more|auto|discord|say|tasks|task|writeup|brandkit|texture|kit)(?:\/([A-Za-z0-9_-]{1,80}))?)?\/?$/;
+const ROUTE = /^\/ops\/b\/(\d{9,11})\/([A-Za-z0-9_-]{43})(?:\/(studio\/(?:next|done|fail)|builder\/(?:next|update)|office\/(?:cleanup|run)|mark|more|auto|discord|say|tasks|task|writeup|brandkit|texture|kit|heatmap(?:\.json)?)(?:\/([A-Za-z0-9_-]{1,80}))?)?\/?$/;
 const num = (v, dflt, min, max) => Math.min(max, Math.max(min, Number.isFinite(parseInt(v, 10)) ? parseInt(v, 10) : dflt));
 const isGet = (request) => request.method === "GET" || request.method === "HEAD";
 // The page's own script sends JSON. A form on another site can't (that would need a CORS preflight,
@@ -63,6 +64,18 @@ export async function handleOps(request, env) {
     return linkPage(env, 410, "This board link has expired", "Get a fresh one by email, or use the board button in the newest prospects email.");
   }
   const base = `/ops/b/${m[1]}/${m[2]}`;
+
+  if (sub === "heatmap" || sub === "heatmap.json") {
+    if (m[4]) return notFound();
+    if (!isGet(request)) return json(405, { ok: false, error: "Use GET." });
+    const options = heatmapOptions(url.searchParams);
+    if (sub === "heatmap.json") {
+      try { return json(200, await loadHeatmap(env.DB, options)); }
+      catch { return json(503, { ok: false, error: "Heatmap data is unavailable." }); }
+    }
+    const paths = await heatmapPaths(env.DB, options.days).catch(() => []);
+    return shell(renderHeatmap(base, options, paths));
+  }
 
   if(sub==="kit"){
     if(!isGet(request)||m[4])return json(405,{ok:false,error:"Use GET."});
@@ -396,10 +409,17 @@ export function renderSiteTraffic(data, window, base) {
 <nav class="row" aria-label="Site traffic date range">${ranges}</nav>`;
   if (!data) return `${start}<p class="empty">Site traffic is unavailable.</p></section>`;
   if (!data.totals.visitors) return `${start}<p class="empty">No site traffic in this date range.</p></section>`;
-  const table = (caption, headers, rows) => `<div class="tablewrap"><table><caption>${caption}</caption>
+  const table = (caption, headers, rows, lastCell) => `<div class="tablewrap"><table><caption>${caption}</caption>
 <thead><tr>${headers.map((label) => `<th scope="col">${label}</th>`).join("")}</tr></thead>
-<tbody>${rows.map(([label, ...cells]) => `<tr><th scope="row">${esc(label)}</th>${cells.map((cell) => `<td>${esc(cell)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+<tbody>${rows.map(([label, ...cells]) => `<tr><th scope="row">${esc(label)}</th>${cells.map((cell) =>
+    `<td>${esc(cell)}</td>`).join("")}${lastCell ? `<td>${lastCell(label)}</td>` : ""}</tr>`).join("")}</tbody></table></div>`;
   const counts = (caption, headers, rows) => table(caption, headers, rows.map((row) => [row.label, row.n]));
+  const pages = data.pages.map(({ label, n, visitors }) => [label, n, visitors]);
+  const heatmapLink = (path) => {
+    if (!isHeatmapPath(path)) return "";
+    const query = new URLSearchParams({ path, days: window === "30" ? 30 : 7 });
+    return `<a href="${esc(base)}/heatmap?${esc(query)}" aria-label="Heatmap for ${esc(path)}">Heatmap</a>`;
+  };
   const { totals } = data;
   const tiles = [
     ["Visitors", totals.visitors], ["Page views", totals.views], ["Form starts", totals.starts],
@@ -407,7 +427,7 @@ export function renderSiteTraffic(data, window, base) {
   ];
   return `${start}<dl class="traffic-tiles">${tiles.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>
 <div class="traffic-tables">
-${table("Top pages", ["Page", "Views", "Visitors"], data.pages.map((row) => [row.label, row.n, row.visitors]))}
+${table("Top pages", ["Page", "Views", "Visitors", "Heatmap"], pages, heatmapLink)}
 ${counts("Top referrer hosts", ["Host", "Views"], data.referrers)}
 ${counts("Top UTM sources", ["Source", "Views"], data.sources)}
 ${counts("Devices", ["Device", "Visitors"], data.devices)}
@@ -697,10 +717,10 @@ function json(status, data) {
   });
 }
 
-function shell({ status = 200, title, body, script = "", base = "" }) {
+function shell({ status = 200, title, body, script = "", base = "", styles = "", frame = false }) {
   const nonce = crypto.randomUUID().replace(/-/g, "");
   // email_off: the zone's email obfuscation would otherwise rewrite addresses into "[email protected]".
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><link rel="icon" href="/assets/img/logo.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png"><meta name="apple-mobile-web-app-title" content="Prospects"><title>${esc(title)}</title><style nonce="${nonce}">${CSS}</style></head><body${base ? ` data-base="${esc(base)}"` : ""}><!--email_off-->${body}<!--/email_off-->${script ? `<script nonce="${nonce}">${script}</script>` : ""}</body></html>`;
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><link rel="icon" href="/assets/img/logo.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png"><meta name="apple-mobile-web-app-title" content="Prospects"><title>${esc(title)}</title><style nonce="${nonce}">${CSS}${styles}</style></head><body${base ? ` data-base="${esc(base)}"` : ""}><!--email_off-->${body}<!--/email_off-->${script ? `<script nonce="${nonce}">${script}</script>` : ""}</body></html>`;
   return new Response(html, {
     status,
     headers: {
@@ -711,7 +731,7 @@ function shell({ status = 200, title, body, script = "", base = "" }) {
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Strict-Transport-Security": HSTS,
-      "Content-Security-Policy": `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      "Content-Security-Policy": `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action ${frame ? "'self'; frame-src 'self'" : "'none'"}; frame-ancestors 'none'`,
     },
   });
 }

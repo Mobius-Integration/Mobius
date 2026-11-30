@@ -1,10 +1,12 @@
 const BODY_LIMIT = 16 * 1024;
 const NAMES = new Set([
   "pageview", "expand", "collapse", "click", "industry_pick", "chip",
-  "form_start", "form_submit", "scroll", "leave",
+  "form_start", "form_submit", "scroll", "leave", "hm_click", "reach",
 ]);
 const UTM = ["utm_source", "utm_medium", "utm_campaign"];
 const CLICK_KINDS = new Set(["internal", "anchor", "tel", "mailto", "outbound"]);
+const HEAT_SELECTOR = /^[a-z0-9#._:>()\- ]{1,200}$/i;
+const HEAT_FIELDS = { rx: [0, 1000], ry: [0, 1000], x: [0, 100000], y: [0, 100000], dh: [0, 200000] };
 const INSERT = `INSERT INTO site_events
   (host, sid, name, path, label, section, extra, ref_host, country, device, likely_bot, client_at)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
@@ -52,6 +54,15 @@ async function readBody(request) {
 function eventFields(event) {
   const extra = {};
   let ref = "";
+  const heat = event.name === "hm_click" || event.name === "reach";
+  if (heat) {
+    const fields = event.name === "hm_click" ? HEAT_FIELDS : { pct: [0, 100] };
+    for (const [key, [min, max]] of Object.entries({ ...fields, vw: [200, 5000] })) {
+      if (!Number.isFinite(event[key])) return null;
+      extra[key] = Math.min(max, Math.max(min, Math.floor(event[key])));
+    }
+    extra.width = extra.vw < 640 ? "s" : extra.vw < 1024 ? "m" : "l";
+  }
   switch (event.name) {
     case "pageview":
       ref = domain(event.ref_host);
@@ -75,8 +86,15 @@ function eventFields(event) {
     case "leave":
       if (Number.isFinite(event.secs)) extra.secs = Math.min(1800, Math.max(0, Math.floor(event.secs)));
       break;
+    case "hm_click":
+      if (typeof event.sel !== "string" || !HEAT_SELECTOR.test(event.sel) || typeof event.rage !== "boolean") return null;
+      extra.sel = event.sel;
+      extra.rage = event.rage;
+      if (typeof event.linkButton === "boolean") extra.linkButton = event.linkButton;
+      break;
   }
-  return [event.name, pathname(event.path), clean(event.label, 80), clean(event.section, 80), JSON.stringify(extra), ref];
+  return [event.name, pathname(event.path), heat ? "" : clean(event.label, 80), heat ? "" : clean(event.section, 80),
+    JSON.stringify(extra), ref];
 }
 
 export async function onRequest({ request, env }) {
@@ -94,8 +112,12 @@ export async function onRequest({ request, env }) {
       : /mobile|iphone|ipod|android/i.test(ua) ? "mobile" : "desktop";
     const bot = Number(/bot|crawl|spider|headless|preview|lighthouse|slurp|facebookexternalhit|curl|wget/i.test(ua));
     const insert = env.DB.prepare(INSERT);
-    const rows = body.events.slice(0, 30).filter((event) => NAMES.has(event?.name))
-      .map((event) => insert.bind(host, body.sid, ...eventFields(event), country, device, bot, clientTime(event.t, now)));
+    const rows = [];
+    for (const event of body.events.slice(0, 30)) {
+      if (!NAMES.has(event?.name)) continue;
+      const fields = eventFields(event);
+      if (fields) rows.push(insert.bind(host, body.sid, ...fields, country, device, bot, clientTime(event.t, now)));
+    }
     if (rows.length) await env.DB.batch(rows);
   } catch {
     // Collection is best effort, including when the table has not been created yet.
