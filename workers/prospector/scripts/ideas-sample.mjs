@@ -3,9 +3,11 @@ import { buildIdeasContext, ideasOk, ideasPrompt, IDEAS_SCHEMA } from "../src/id
 import { composeDraft, replyIntent } from "../src/replykit.js";
 import { runCodexTurn } from "./studio-pc.mjs";
 
-const [fixturesFile, out = "ideas-sample.md"] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const force = args.includes("--force");
+const [fixturesFile, requested = "ideas-sample.md"] = args.filter((a) => a !== "--force");
 if (!fixturesFile) {
-  console.error("Usage: node scripts/ideas-sample.mjs fixtures.json [out.md]");
+  console.error("Usage: node scripts/ideas-sample.mjs fixtures.json [out.md] [--force]");
   process.exit(1);
 }
 
@@ -29,5 +31,16 @@ for (const fixture of fixtures) {
   sections.push(ideas ? composeDraft({
     name: ctx.name, intent: replyIntent(ctx.reply), busywork: true, ideas, hasBookingTool: ctx.hasBookingTool,
   }) : "Rejected: Codex output did not pass the ideas validator.");
+}
+// Never clobber real drafts by accident: without --force, an existing file that holds a draft is kept
+// and this run goes to a timestamped name beside it.
+let out = requested;
+if (!force) {
+  const existing = await readFile(requested, "utf8").catch(() => "");
+  if (/^Hi .+,\r?$/m.test(existing)) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    out = requested.replace(/(?:\.md)?$/i, "-" + stamp + ".md");
+    console.error("Kept " + requested + " (it has drafts); wrote " + out + " instead. Pass --force to overwrite.");
+  }
 }
 await writeFile(out, sections.join("\n\n") + "\n", "utf8");

@@ -130,10 +130,14 @@ test("idea drafts use the existing call and question wording and skip known book
   assert.match(other, /Which one would save you the most time\?/);
   assert.doesNotMatch(other, /which booking or scheduling tool|Saturday/);
   const call = composeDraft({ ...opts, intent: "call" });
-  assert.match(call, /Thanks, happy to talk\. What day and time work for you this week\? Ten minutes is plenty to start\./);
+  assert.match(call, /^Hi there,\n\nThanks, happy to talk\. What day and time work for you this week\? Ten minutes is plenty to start\.\n\nIn the meantime, here are three ideas for Salon Allure:\n\n1\. /);
+  assert.equal(call.match(/Ten minutes is plenty/g).length, 1);
+  assert.doesNotMatch(call, /Thanks for the yes/);
   assert.doesNotMatch(call, /within one business day|Which one would/);
   const question = composeDraft({ ...opts, intent: "question", answer: "We can work with what you already use." });
-  assert.match(question, /Thanks for writing back\. We can work with what you already use\.\n\nThanks for the yes!/);
+  assert.match(question, /Thanks for writing back\. We can work with what you already use\.\n\nHere are the three ideas for Salon Allure I mentioned:\n\n1\. /);
+  assert.doesNotMatch(question, /Thanks for the yes|happy to talk/);
+  assert.match(other, /^Hi there,\n\nThanks for the yes! Here are three ideas for Salon Allure:/);
   assert.doesNotMatch(question, /within one business day/);
   assert.match(composeDraft({ ...opts, intent: "question" }), /Good question\. I'd rather give you a proper answer/);
   const withPackages = (ids) => composeDraft({ ...opts, intent: "yes", ideas: good.ideas.map((idea, i) => ({ ...idea, package_id: ids[i] })) });

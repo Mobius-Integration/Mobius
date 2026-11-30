@@ -142,15 +142,17 @@ export function composeDraft({ first, intent, partner = false, group = null, fin
   const parts = [`Hi ${first || "there"},`];
   if (busywork && !partner) {
     if (ideas && IDEAS_INTENTS.has(intent)) {
-      if (intent === "question") parts.push("Thanks for writing back. " + (answer || FALLBACK_ANSWER));
+      const who = displayName(name) || "your business";
+      // The opener follows the reply: a call request gets the scheduling question first, a question gets its answer first.
+      if (intent === "question") parts.push("Thanks for writing back. " + (answer || FALLBACK_ANSWER), "Here are the three ideas for " + who + " I mentioned:");
+      else if (intent === "call") parts.push(BUSYWORK_CALL, "In the meantime, here are three ideas for " + who + ":");
+      else parts.push("Thanks for the yes! Here are three ideas for " + who + ":");
       parts.push(
-        "Thanks for the yes! Here are three ideas for " + (displayName(name) || "your business") + ":",
         ideas.map(({ title, what }, i) => (i + 1) + ". " + title + ": " + what).join("\n"),
         "Plot twist: a little automation of mine put this list together when your reply came in, and I read every line before sending it. That's the kind of thing I'd set up for you.",
         "What it costs:\n" + ideasPrices(ideas),
         "Every project gets a fixed price in writing before any work starts, and third-party software fees are billed at cost. I'm also taking on three founding clients at a reduced rate, and there's still room.",
       );
-      if (intent === "call") parts.push(BUSYWORK_CALL);
       if (intent === "yes" || intent === "other") {
         parts.push("Which one would save you the most time? Reply with the number and I'll show you what setting it up looks like."
           + (hasBookingTool ? "" : " And which booking or scheduling tool do you use, if any?"));
