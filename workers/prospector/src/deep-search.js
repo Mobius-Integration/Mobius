@@ -1,10 +1,11 @@
 // Read-only GETs on the business's own site, under the MobiusProspector user agent.
 // Check robots before each path (including redirect targets). Use only addresses published in plain text.
-import { readCapped } from "../../shared/site-check.js";
+import { readCapped, readCappedBytes } from "../../shared/site-check.js";
 import { emailBase, hostOf, hrefOf, labelOf, mxOk, PROSPECTOR_UA, rankedEmails, robotsAllows } from "./contacts.js";
 import { footerText, TEXT_SIGNATURE } from "./digest.js";
 import { etParts, restaurantHold, sqlTime } from "./outbox-rules.js";
 
+const ROBOTS_BYTES = 32 * 1024;
 const PAGE_BYTES = 150 * 1024;
 const PDF_BYTES = 1024 * 1024;
 const MAX_PAGES = 12;
@@ -29,19 +30,17 @@ function pathHint(url) {
   catch { return url.pathname; }
 }
 
-function robotsPath(url) {
-  const decode = (path) => path.replace(/(?:%[\da-f]{2})+/gi, (escaped) => {
+function decodeRobotsPath(path) {
+  return path.replace(/(?:%[\da-f]{2})+/gi, (escaped) => {
     try { return decodeURIComponent(escaped); }
     catch { return escaped.replace(/%[0-7][\da-f]/gi, decodeURIComponent); }
   });
-  const normalized = new URL(url);
-  normalized.pathname = decode(url.pathname).replaceAll("%", "%25").replace(/\\/g, "/").replace(/\/{2,}/g, "/");
-  return decode(normalized.pathname) + url.search;
 }
 
-function plainEmailMarkup(html) {
-  return html.replace(/<(a|span)\b(?=[^>]*(?:\bdata-cfemail\b|\/cdn-cgi\/l\/email-protection))[^>]*>[\s\S]*?<\/\1\s*>/gi,
-    (markup) => " ".repeat(markup.length));
+function robotsPath(url) {
+  const normalized = new URL(url);
+  normalized.pathname = decodeRobotsPath(url.pathname).replace(/[%?#]/g, encodeURIComponent).replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  return normalized.pathname + url.search;
 }
 
 function sitemapLinks(xml) {
@@ -89,8 +88,10 @@ export async function searchOwnSite(p, { fetchImpl = fetch } = {}) {
       let rules = null;
       try {
         const res = await get(url);
-        if (res.ok) rules = res.body ? await readCapped(res, 32 * 1024) : "";
-        else {
+        if (res.ok) {
+          const bytes = res.body ? await readCappedBytes(res, ROBOTS_BYTES + 1) : new Uint8Array();
+          if (bytes.length <= ROBOTS_BYTES) rules = new TextDecoder().decode(bytes);
+        } else {
           await res.body?.cancel();
           if (res.status === 404 || res.status === 410) rules = "";
         }
@@ -110,7 +111,8 @@ export async function searchOwnSite(p, { fetchImpl = fetch } = {}) {
         robotsUnavailable = true;
         return null;
       }
-      if (!robotsAllows(rules, robotsPath(url)) || !robotsAllows(rules, url.pathname + url.search)) return null;
+      const allowed = (path) => robotsAllows(rules, path, undefined, decodeRobotsPath);
+      if (!allowed(robotsPath(url)) || !allowed(url.pathname + url.search)) return null;
       sources.push(url.href);
       requests++;
       if (kind === "sitemap") sitemapsFetched++;
@@ -169,8 +171,8 @@ export async function searchOwnSite(p, { fetchImpl = fetch } = {}) {
         if (linked && (discoverPages || PDF.test(linked.pathname))) add(href, page.url, labelOf(label));
       }
     }
-    const markup = page.pdf ? pdfText(page.body) : plainEmailMarkup(page.body);
-    for (const { email } of rankedEmails(markup, site)) {
+    const markup = page.pdf ? pdfText(page.body) : page.body;
+    for (const { email } of rankedEmails(markup, site, { publishedOnly: !page.pdf })) {
       if (emailBase(email, site) >= 20 && await mxOk(email.split("@")[1], { fetchImpl })) {
         return { email, source: page.url.href };
       }

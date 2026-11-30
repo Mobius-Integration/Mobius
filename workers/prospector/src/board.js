@@ -29,7 +29,7 @@ import { setupDiscord, discordApi, discordSend, saveBotKey } from "./discord.js"
 import { etParts, etToUtc, addDays, sqlTime } from "./outbox-rules.js";
 import { heatmapOptions, heatmapPaths, isHeatmapPath, loadHeatmap, renderHeatmap } from "./heatmap.js";
 
-const ROUTE = /^\/ops\/b\/(\d{9,11})\/([A-Za-z0-9_-]{43})(?:\/(studio\/(?:next|done|fail)|builder\/(?:next|update)|forms(?:\/(?:claim|report|authorize))?|office\/(?:cleanup|run)|mark|more|auto|discord|say|tasks|task|writeup|brandkit|texture|kit|heatmap(?:\.json)?)(?:\/([A-Za-z0-9_-]{1,80}))?)?\/?$/;
+const ROUTE = /^\/ops\/b\/(\d{9,11})\/([A-Za-z0-9_-]{43})(?:\/(studio\/(?:next|done|fail)|builder\/(?:next|update)|forms(?:\/(?:claim|report|approve|dispatch))?|office\/(?:cleanup|run)|mark|more|auto|discord|say|tasks|task|writeup|brandkit|texture|kit|heatmap(?:\.json)?)(?:\/([A-Za-z0-9_-]{1,80}))?)?\/?$/;
 const num = (v, dflt, min, max) => Math.min(max, Math.max(min, Number.isFinite(parseInt(v, 10)) ? parseInt(v, 10) : dflt));
 const isGet = (request) => request.method === "GET" || request.method === "HEAD";
 // The page's own script sends JSON. A form on another site can't (that would need a CORS preflight,
@@ -105,17 +105,23 @@ export async function handleOps(request, env) {
     if (sub === "forms") {
       const action = (await request.json().catch(() => null))?.action;
       if (action !== "pause" && action !== "resume") return json(400, { ok: false, error: "Bad request." });
-      await metaSet(env.DB, "forms_paused", action === "pause" ? "1" : null);
-      return json(200, { ok: true });
+      try {
+        await metaSet(env.DB, "forms_paused", action === "pause" ? "1" : null);
+        return json(200, { ok: true });
+      } catch (error) {
+        if (!String(error?.message).includes("Form dispatch in progress")) throw error;
+        return json(409, { ok: false, error: "A form is dispatching. Try pausing again in a moment." });
+      }
     }
-    const { authorizeForm, claimForm, formAgentAuthorized, reportForm } = await import("./forms.js");
+    const { approveForm, claimForm, dispatchForm, formAgentAuthorized, reportForm } = await import("./forms.js");
     if (!await formAgentAuthorized(request, env.DB)) return json(404, { ok: false, error: "Not found." });
     if (sub === "forms/claim") {
       const fresh = Number(m[1]) * 1000 - Date.now() < 15 * 86400 * 1000 ? await boardUrl(env) : null;
       return json(200, { job: await claimForm(env), fresh });
     }
     const body = await request.json().catch(() => null);
-    const ok = !!body && await (sub === "forms/authorize" ? authorizeForm(env, body) : reportForm(env, body));
+    const action = sub === "forms/approve" ? approveForm : sub === "forms/dispatch" ? dispatchForm : reportForm;
+    const ok = typeof body?.claimToken === "string" && await action(env, body);
     return json(ok ? 200 : 409, { ok });
   }
 

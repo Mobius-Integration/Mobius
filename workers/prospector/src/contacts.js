@@ -8,6 +8,7 @@
 // protection, HTML-entity tricks): that is the owner saying "not for scrapers", so those sites get the
 // contact page link, and `hidden` is set so the board can say why there's no email.
 
+import { attributes, hidden, voidTags } from "../../shared/form-check.js";
 import { readCappedBytes } from "../../shared/site-check.js";
 
 const MAX_BYTES = 150 * 1024;
@@ -70,21 +71,8 @@ export function emailCandidates(html) {
   for (const m of text.matchAll(/[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}/g)) {
     list.push({ value: m[0], at: m.index, mailto: false });
   }
-  // Structured data: the business's own statement of its email.
   for (const m of html.matchAll(/<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
-    let data;
-    try { data = JSON.parse(m[1]); } catch { continue; }
-    const stack = [data];
-    for (let guard = 0; stack.length && guard < 500; guard++) {
-      const v = stack.pop();
-      if (Array.isArray(v)) stack.push(...v);
-      else if (v && typeof v === "object") {
-        for (const [k, val] of Object.entries(v)) {
-          if (k === "email" && typeof val === "string") list.push({ value: val.replace(/^mailto:/i, ""), at: m.index, mailto: true });
-          else if (val && typeof val === "object") stack.push(val);
-        }
-      }
-    }
+    addJsonLdEmails(list, m[1], m.index);
   }
   for (const m of html.matchAll(/itemprop\s*=\s*["']email["'][^>]*?(?:content\s*=\s*["']([^"']+)["']|>\s*([^<\s][^<]*?)\s*<)/gi)) {
     const v = String(m[1] || m[2] || "").trim().replace(/^mailto:/i, "");
@@ -93,9 +81,89 @@ export function emailCandidates(html) {
   return { list, text };
 }
 
+function addJsonLdEmails(list, json, at) {
+  let data;
+  try { data = JSON.parse(json); } catch { return; }
+  const stack = [data];
+  for (let guard = 0; stack.length && guard < 500; guard++) {
+    const v = stack.pop();
+    if (Array.isArray(v)) stack.push(...v);
+    else if (v && typeof v === "object") {
+      for (const [k, val] of Object.entries(v)) {
+        if (k === "email" && typeof val === "string") list.push({ value: val.replace(/^mailto:/i, ""), at, mailto: true });
+        else if (val && typeof val === "object") stack.push(val);
+      }
+    }
+  }
+}
+
+const RAW_CONTACT_TAGS = new Set(["script", "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes"]);
+const HIDDEN_CONTACT_TAGS = new Set(["template", "noscript", "svg", "canvas", "select"]);
+
+// Walk the fetched markup without executing scripts. Preserve text offsets for the designer-credit filter.
+function publishedEmailCandidates(html) {
+  const list = [], stack = [], text = [];
+  const tokens = /<!--[\s\S]*?(?:--!?>|$)|<[!?][^>]*(?:>|$)|<\/?([a-z][\w:-]*)(?=[\s/>])((?:[^"'<>]|"[^"]*"|'[^']*')*)>|<\/?[a-z][\s\S]*$|[^<]+|</gi;
+  let match;
+  while ((match = tokens.exec(html))) {
+    const [token, tagName, attrText] = match;
+    const tag = tagName?.toLowerCase();
+    const at = match.index;
+    const parent = stack.at(-1);
+    if (!tag) {
+      text.push(!parent?.hidden && !parent?.head && !token.startsWith("<") ? token : " ".repeat(token.length));
+      continue;
+    }
+
+    if (token.startsWith("</")) {
+      const end = stack.findLastIndex((entry) => entry.tag === tag);
+      if (end >= 0) stack.length = end;
+    } else {
+      const attrs = attributes(attrText);
+      const invisible = parent?.hidden || hidden(attrs) || HIDDEN_CONTACT_TAGS.has(tag) ||
+        Object.hasOwn(attrs, "data-cfemail") || /\/cdn-cgi\/l\/email-protection/i.test(attrs.href || "");
+      if (tag === "plaintext") break;
+      if (RAW_CONTACT_TAGS.has(tag)) {
+        const closing = new RegExp("</" + tag + "\\s*>", "gi");
+        closing.lastIndex = tokens.lastIndex;
+        const end = closing.exec(html);
+        if (!end) break;
+        if (!invisible && tag === "script" && attrs.type?.trim().toLowerCase() === "application/ld+json") {
+          addJsonLdEmails(list, html.slice(tokens.lastIndex, end.index), at);
+        }
+        tokens.lastIndex = closing.lastIndex;
+      } else {
+        const raw = attrText.includes("&") ? attributes(attrText, (value) => value) : attrs;
+        const microdata = raw.itemprop?.split(/\s+/).includes("email");
+        if (!invisible && microdata && tag === "meta" && raw.content) {
+          list.push({ value: raw.content, at, mailto: true });
+        }
+        if (!invisible && ((!parent?.head && (tag === "a" || tag === "area")) || (tag === "link" && microdata))) {
+          const mailto = /^\s*mailto:([^"'?#\s>]+)/i.exec(raw.href || "");
+          if (mailto) {
+            let value = mailto[1];
+            try { value = decodeURIComponent(value); } catch { /* keep as written */ }
+            list.push({ value, at, mailto: true });
+          }
+        }
+        if (!voidTags.has(tag) && !(tag === "svg" && token.endsWith("/>"))) {
+          stack.push({ tag, hidden: invisible, head: parent?.head || tag === "head" });
+        }
+      }
+    }
+    text.push(" ".repeat(tokens.lastIndex - at));
+  }
+
+  const visible = text.join("");
+  for (const m of visible.matchAll(/[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}/g)) {
+    list.push({ value: m[0], at: m.index, mailto: false });
+  }
+  return { list, text: visible };
+}
+
 // Ranked addresses for the business at siteUrl, retaining page order for ties.
-export function rankedEmails(html, siteUrl) {
-  const { list, text } = emailCandidates(html);
+export function rankedEmails(html, siteUrl, { publishedOnly = false } = {}) {
+  const { list, text } = (publishedOnly ? publishedEmailCandidates : emailCandidates)(html);
   const ranks = new Map();
   for (const c of list) {
     const e = String(c.value).trim().toLowerCase().replace(/^mailto:/, "").replace(/[.,;:]+$/, "");
@@ -179,7 +247,7 @@ export const hasContactForm = (html) => /<form\b[\s\S]*?(type\s*=\s*["']?email|<
 
 // robots.txt: may our crawler fetch this path? The group for our own name wins over "*"; the longest
 // matching rule wins; Allow beats Disallow on a tie. No file or no rules: allowed.
-export function robotsAllows(robotsText, path, agent = "mobiusprospector") {
+export function robotsAllows(robotsText, path, agent = "mobiusprospector", normalize = (value) => value) {
   const groups = [];
   let cur = null;
   for (const raw of String(robotsText || "").split(/\r?\n/)) {
@@ -195,12 +263,16 @@ export function robotsAllows(robotsText, path, agent = "mobiusprospector") {
   }
   const own = groups.filter((g) => g.agents.some((a) => a !== "*" && agent.includes(a)));
   const use = own.length ? own : groups.filter((g) => g.agents.includes("*"));
+  const normalized = normalize(path);
   let best = null;
   for (const g of use) {
     for (const [f, v] of g.rules) {
       if (!v) continue;
-      const re = new RegExp("^" + v.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\\\$$/, "$"));
-      if (re.test(path) && (!best || v.length > best.len || (v.length === best.len && f === "allow"))) best = { len: v.length, allow: f === "allow" };
+      const end = v.endsWith("$");
+      const parts = (end ? v.slice(0, -1) : v).split("*").map(normalize);
+      const re = new RegExp("^" + parts.map((part) => part.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&")).join(".*") + (end ? "$" : ""));
+      const len = parts.join("*").length + Number(end);
+      if (re.test(normalized) && (!best || len > best.len || (len === best.len && f === "allow"))) best = { len, allow: f === "allow" };
     }
   }
   return best ? best.allow : true;

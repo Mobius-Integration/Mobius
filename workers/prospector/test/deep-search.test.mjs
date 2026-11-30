@@ -116,3 +116,63 @@ test("fetches at most ten sitemap files within the document budget", async () =>
   assert.equal(hits.filter((url) => url.endsWith(".xml")).length, 10);
   assert.equal(hits.length, 13);
 });
+
+test("deep search matches encoded robots rules and request paths consistently", async () => {
+  const { hits, search } = fixture("encoded-robots.test", {
+    "/robots.txt": "User-agent: *\nDisallow: /%70rivacy\nDisallow: /about?token=%61\nDisallow: /terms%2A\n",
+    "/": '<a href="/privacy">Privacy</a><a href="/%70rivacy-policy">Privacy</a>' +
+      '<a href="/about?token=%61">About</a><a href="/terms">Terms</a>',
+    "/terms": "<p>info@encoded-robots.test</p>",
+  });
+  assert.equal((await search()).email, "info@encoded-robots.test");
+  assert.deepEqual(hits.filter((hit) => hit.includes("encoded-robots.test/")).map((hit) => new URL(hit).pathname),
+    ["/robots.txt", "/sitemap.xml", "/", "/terms"]);
+});
+
+test("deep search treats a robots file beyond the byte cap as unavailable", async () => {
+  const prefix = "#" + "x".repeat(32 * 1024 - 2) + "\n";
+  for (const suffix of ["", "User-agent: *\nDisallow: /privacy\n"]) {
+    const { hits, search } = fixture(suffix ? "truncated-robots.test" : "complete-robots.test", {
+      "/robots.txt": new Response(prefix + suffix),
+      "/": '<a href="/privacy">Privacy</a>',
+    });
+    const result = await search();
+    if (suffix) {
+      assert.equal(result.robotsUnavailable, true);
+      assert.deepEqual(hits, ["https://truncated-robots.test/robots.txt"]);
+    } else {
+      assert.equal(result.robotsUnavailable, undefined);
+      assert.ok(hits.some((url) => url.endsWith("/privacy")));
+    }
+  }
+});
+
+test("deep search accepts only published text, mailto links and structured data", async () => {
+  const host = "published-only.test";
+  const hidden = [
+    '<!-- <a href="mailto:info@HOST">info@HOST</a> -->',
+    '<!-- <script type="application/ld+json">{"email":"info@HOST"}</script> -->',
+    '<script>const link = \'<a href="mailto:info@HOST">info@HOST</a>\';</script>',
+    '<script data-type="application/ld+json">{"email":"info@HOST"}</script>',
+    '<style>p::after { content: "info@HOST"; }</style>',
+    '<div hidden><div><a href="mailto:info@HOST">info@HOST</a></div></div>',
+    '<div style="display:none">info@HOST</div>',
+    '<div aria-hidden="true"><meta itemprop="email" content="info@HOST"></div>',
+    '<template><a href="mailto:info@HOST">info@HOST</a></template>',
+    '<input type="hidden" itemprop="email" value="info@HOST" content="info@HOST">',
+    '<div data-href="mailto:info@HOST" title=\'href="mailto:info@HOST"\'></div>',
+    '<a data-href="mailto:info@HOST">Email us</a>',
+  ].join("").replaceAll("HOST", host);
+  const unpublished = fixture(host, { "/": hidden });
+  assert.equal((await unpublished.search()).email, undefined);
+  assert.ok(!unpublished.hits.some((url) => url.includes("cloudflare-dns")));
+
+  for (const markup of [
+    '<p>Contact support@HOST</p>',
+    '<a href="mailto:support@HOST">Email us</a>',
+    '<head><script type="application/ld+json">{"@graph":[{"email":"support@HOST"}]}</script></head>',
+    '<meta content="support@HOST" itemprop="email">',
+  ]) {
+    assert.equal((await fixture(host, { "/": hidden + markup.replaceAll("HOST", host) }).search()).email, "support@" + host);
+  }
+});

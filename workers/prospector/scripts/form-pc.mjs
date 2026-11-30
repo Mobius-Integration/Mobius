@@ -183,6 +183,26 @@ async function openForm(page, flow, url, robots, site) {
   return report("failed", "page error");
 }
 
+// Hold the browser request until the Worker atomically reserves its dispatch.
+export async function permitFormPost(flow, dispatch, post) {
+  if (flow.usedPost) return null;
+  flow.usedPost = true;
+  const startedAt = Date.now();
+  flow.pendingDispatch = (async () => {
+    flow.dispatched = await Promise.resolve().then(dispatch).catch(() => {
+      flow.dispatchUncertain = true;
+      return false;
+    });
+    // A suspended helper can wake after the Worker has reconciled its stale lock.
+    if (flow.dispatched && Date.now() - startedAt >= 15_000) {
+      flow.dispatchUncertain = true;
+      flow.dispatched = false;
+    }
+    return flow.dispatched ? post() : null;
+  })();
+  return flow.pendingDispatch;
+}
+
 async function prepareBrowser(browser, job) {
   // Keep Chrome's own UA, including its installed version, and append our identity.
   const probe = await browser.newPage();
@@ -222,11 +242,12 @@ async function prepareBrowser(browser, job) {
     }
     if (flow.phase === "submit" && (document || !read)) {
       const url = safeUrl(request.url(), job.site);
-      if (!url || (!read && (request.method() !== "POST" || flow.usedPost))) return route.abort();
-      if (!read) flow.usedPost = true;
+      if (!url || (!read && request.method() !== "POST")) return route.abort();
       // Handle HTTP redirects explicitly to prevent re-posts to 307/308 targets.
       try {
-        const response = await route.fetch({ maxRedirects: 0, timeout: 9000 });
+        const fetchOnce = () => route.fetch({ maxRedirects: 0, timeout: 9000 });
+        const response = read ? await fetchOnce() : await permitFormPost(flow, flow.dispatch, fetchOnce);
+        if (!response) return route.abort();
         try {
           const headers = response.headers();
           flow.bot ||= headers["cf-mitigated"] === "challenge" ? "Cloudflare challenge" : null;
@@ -265,15 +286,17 @@ async function prepareBrowser(browser, job) {
 const confirmation = /\b(?:thank you|thanks) (?:for (?:contacting|reaching out|your (?:message|inquiry|submission))|we (?:received|have received|got))|\b(?:message|inquiry|form) (?:was |has been )?(?:sent|submitted|received)\b|(?:^|[.!?]\s+)(?:thank you|thanks)(?=[.!]|$)/im;
 const formError = /\b(?:something went wrong|submission failed|there (?:was|is) an error|unable to send|could not send|please (?:try again|correct the following))\b/i;
 
-export async function submitOnce(page, submit, flow, before, startUrl, fields) {
-  flow.phase = "submit";
+export async function submitOnce(page, submit, flow, before, startUrl, fields, approve) {
+  const queued = () => report("queued", null, fields);
   const unconfirmed = (reason = "confirmation unavailable") => report("unconfirmed", reason, fields);
   try {
-    const deadline = Date.now() + 15_000;
     const initial = new URL(startUrl);
+    if (!await approve().catch(() => false)) return queued();
+    const deadline = Date.now() + 15_000;
     let sent = false;
+    flow.phase = "submit";
     await submit.click({ timeout: 3500 });
-    while (Date.now() < deadline && !flow.bot && !flow.responseError) {
+    while (Date.now() < deadline && !flow.bot && !flow.responseError && flow.dispatched !== false) {
       if (flow.redirect) {
         const target = flow.redirect;
         flow.redirect = null;
@@ -292,18 +315,22 @@ export async function submitOnce(page, submit, flow, before, startUrl, fields) {
       }
       if (!flow.bot && !flow.responseError) await delay(Math.max(0, Math.min(300, deadline - Date.now())));
     }
+    await flow.pendingDispatch?.catch(() => {});
+    if (flow.dispatchUncertain) return unconfirmed();
+    if (!flow.dispatched) return queued();
     if (flow.bot) return unconfirmed(flow.bot);
     if (flow.responseError) return unconfirmed();
     return report(sent ? "submitted" : "unconfirmed", null, fields);
   } catch {
+    await flow.pendingDispatch?.catch(() => {});
     // Even a click timeout can happen after the browser has dispatched the submission.
-    return unconfirmed();
+    return flow.dispatched || flow.dispatchUncertain ? unconfirmed() : queued();
   } finally {
     flow.phase = "fill";
   }
 }
 
-export async function runFormJob(browser, job, { authorize, logDir = LOG_DIR } = {}) {
+export async function runFormJob(browser, job, { approve, dispatch, logDir = LOG_DIR } = {}) {
   const initial = safeUrl(job.url, job.site);
   if (!initial) return report("blocked_policy", "outside business site");
   initial.hash = "";
@@ -391,8 +418,9 @@ export async function runFormJob(browser, job, { authorize, logDir = LOG_DIR } =
     await submit.click({ trial: true });
     if (flow.bot) return report("blocked_captcha", flow.bot, fields);
     const platform = platforms.find(([, pattern]) => pattern.test(before.html))?.[0] || null;
-    if (!await authorize({ id: job.id, host: job.site, platform })) return null;
-    const outcome = await submitOnce(page, submit, flow, after, page.url(), fields);
+    const details = { id: job.id, claimToken: job.claimToken, host: job.site, platform };
+    flow.dispatch = () => dispatch(details);
+    const outcome = await submitOnce(page, submit, flow, after, page.url(), fields, () => approve(details));
     if (outcome.state === "submitted" || outcome.state === "unconfirmed") {
       try { await saveScreenshot(page, job.id, outcome.state, logDir); }
       catch { console.error("Form " + job.id + " confirmation screenshot failed"); }
@@ -430,18 +458,20 @@ async function start(once) {
         await writeFile(file, fresh + "\n").catch(() => console.error("Could not save the refreshed forms board link."));
       }
       if (job) {
+        const check = async (path, data) => {
+          const response = await call(path, data);
+          if (response.status !== 409 && !response.ok) throw new Error("Form authorization failed.");
+          return response.ok;
+        };
         const result = await runFormJob(browser, job, {
-          authorize: async (data) => {
-            const response = await call("authorize", data);
-            if (response.status !== 409 && !response.ok) throw new Error("Form authorization failed.");
-            return response.ok;
-          },
+          approve: (data) => check("approve", data),
+          dispatch: (data) => check("dispatch", data),
         });
         if (result) {
           let accepted = false;
           for (let retry = 0; retry < 3 && !accepted; retry++) {
             if (retry) await delay(2000);
-            accepted = (await call("report", { id: job.id, ...result }).catch(() => null))?.ok;
+            accepted = (await call("report", { id: job.id, claimToken: job.claimToken, ...result }).catch(() => null))?.ok;
           }
           if (!accepted) throw new Error("Form report rejected.");
         }

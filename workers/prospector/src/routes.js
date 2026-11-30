@@ -1,4 +1,5 @@
 // Assign checked contact lookups and old no-email drafts to their next contact route.
+import { formSiteKey, formSitesAvailable } from "./form-sites.js";
 import { hostOf } from "./contacts.js";
 import { formText, PICK_COLUMNS, prepareOne } from "./digest.js";
 import { metaSet, plausible } from "./outbox.js";
@@ -49,13 +50,20 @@ function formContact(p) {
 
 async function enqueueForm(env, p, contact) {
   const db = env.DB;
+  const site = formSiteKey(p.website), formSite = formSiteKey(contact.url);
+  if (!site || !formSite) return;
   const oldDraft = p.status === "digested" ? p.outreach_id : null;
+  const keys = "(SELECT ? AS site_key, ? AS form_site_key) keys";
+  const available = formSitesAvailable("keys.site_key", "keys.form_site_key");
+  if (!oldDraft && !await db.prepare(`SELECT 1 FROM ${keys} WHERE ${available}`).bind(site, formSite).first()) return;
   const item = oldDraft ? null : await prepareOne(env, p, contact);
   const statements = [
-    db.prepare(`INSERT INTO form_jobs (prospect_id, outreach_id, form_url)
-      SELECT p.id, ?, ? FROM prospects p WHERE p.id = ? AND ${MAY_ROUTE}
+    db.prepare(`INSERT INTO form_jobs (prospect_id, outreach_id, form_url, site_key, form_site_key)
+      SELECT p.id, ?, ?, keys.site_key, keys.form_site_key
+      FROM prospects p CROSS JOIN ${keys}
+      WHERE p.id = ? AND ${MAY_ROUTE} AND ${available}
         AND p.status = ? AND (? IS NULL OR ? = ${LATEST})
-      ON CONFLICT(prospect_id) DO NOTHING`).bind(oldDraft, contact.url, p.id, p.status, oldDraft, oldDraft),
+      ON CONFLICT(prospect_id) DO NOTHING`).bind(oldDraft, contact.url, site, formSite, p.id, p.status, oldDraft, oldDraft),
   ];
 
   if (item) {

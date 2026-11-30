@@ -59,17 +59,17 @@ export function policyBlock(pageText) {
 }
 
 const controlTags = new Set(["input", "textarea", "select", "button"]);
-const voidTags = new Set("area base br col embed hr img input link meta param source track wbr".split(" "));
+export const voidTags = new Set("area base br col embed hr img input link meta param source track wbr".split(" "));
 const honeypot = /\b(?:honey\s*pot|hpot|hp|trap|anti\s*spam|spam\s*trap|leave (?:this |the )?(?:field )?(?:blank|empty)|do not fill|don t fill|fax(?: number)?)\b/i;
-const hidden = (a) => "hidden" in a || "inert" in a || a["aria-hidden"] === "true" ||
+export const hidden = (a) => "hidden" in a || "inert" in a || a["aria-hidden"] === "true" ||
   /(?:^|[;\s])(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:[;\s!]|$))/i.test(a.style || "") ||
   /\b(?:left|top)\s*:\s*-(?:\d{3,})(?:px|rem|em)\b|\bclip-path\s*:\s*inset\(\s*50%/i.test(a.style || "") ||
   /(?:^|\s)(?:hidden|sr-only|visually-hidden|screen-reader-text|d-none|offscreen)(?:\s|$)/i.test(a.class || "");
 
-function attributes(tag) {
+export function attributes(tag, decodeValue = decode) {
   const attrs = Object.create(null);
   for (const m of tag.matchAll(/([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+)))?/g)) {
-    attrs[m[1].toLowerCase()] ??= decode(m[2] ?? m[3] ?? m[4] ?? "");
+    attrs[m[1].toLowerCase()] ??= decodeValue(m[2] ?? m[3] ?? m[4] ?? "");
   }
   return attrs;
 }

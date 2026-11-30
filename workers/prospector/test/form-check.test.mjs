@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { botCheck, classifyForm, mapFields, policyBlock } from "../../shared/form-check.js";
-import { fixtureVerdict, submitOnce } from "../scripts/form-pc.mjs";
+import { fixtureVerdict, permitFormPost, submitOnce } from "../scripts/form-pc.mjs";
 
 const fixtures = new URL("./fixtures/forms/", import.meta.url);
 const read = (name) => readFileSync(new URL(name + ".html", fixtures), "utf8");
@@ -115,15 +115,38 @@ test("a click timeout or network error leaves a send unconfirmed after a single 
     const submit = { async click() {
       assert.equal(flow.phase, "submit");
       clicks++;
+      await permitFormPost(flow, async () => true, async () => {});
       if (event === "click-timeout") throw new DOMException("Timed out after dispatch", "TimeoutError");
       if (event === "post-network") flow.responseError = true;
       if (event === "redirect-timeout") flow.redirect = "https://fixture.test/thanks";
     } };
     const page = { async goto() { throw new DOMException("Navigation timed out", "TimeoutError"); } };
-    assert.deepEqual(await submitOnce(page, submit, flow, {}, "https://fixture.test/contact", fields),
+    assert.deepEqual(await submitOnce(page, submit, flow, {}, "https://fixture.test/contact", fields, async () => true),
       { state: "unconfirmed", reason: "confirmation unavailable", fields }, event);
     assert.equal(clicks, 1);
     assert.equal(flow.phase, "fill");
   }
 });
 
+
+test("the PC checks live mode before clicking and holds the POST for dispatch approval", async () => {
+  for (const stopAt of ["click", "dispatch"]) {
+    const flow = { phase: "fill" }, events = [];
+    const submit = { async click() {
+      events.push("click");
+      assert.equal(flow.phase, "submit");
+      await permitFormPost(flow, async () => {
+        events.push("dispatch check");
+        return false;
+      }, async () => events.push("POST"));
+    } };
+    const approve = async () => {
+      events.push("click check");
+      assert.equal(flow.phase, "fill");
+      return stopAt !== "click";
+    };
+    assert.deepEqual(await submitOnce({}, submit, flow, {}, "https://fixture.test/contact", ["message"], approve),
+      { state: "queued", reason: null, fields: ["message"] });
+    assert.deepEqual(events, stopAt === "click" ? ["click check"] : ["click check", "click", "dispatch check"]);
+  }
+});
