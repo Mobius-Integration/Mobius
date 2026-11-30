@@ -61,6 +61,20 @@ test("honors robots on the sitemap, homepage, sitemap pages, and redirect destin
   assert.deepEqual(blockedHome.hits, ["https://no-home.test/robots.txt"]);
 });
 
+test("robots prefers the exact MobiusProspector token and falls back to wildcard", async () => {
+  const host = "robots-agents.test";
+  const short = "User-agent: mobius\nDisallow: /\n";
+  const wildcard = "User-agent: *\nDisallow: /about\n";
+  const exact = "User-agent: MobiusPROSPECTOR\nAllow: /about\n";
+  const page = { "/": '<a href="/about">About</a>', "/about": "info@" + host };
+  for (const [rules, aboutAllowed] of [[short, true], [short + wildcard, false], [short + wildcard + exact, true]]) {
+    const { hits, search } = fixture(host, { ...page, "/robots.txt": rules });
+    assert.equal((await search()).email, aboutAllowed ? "info@" + host : undefined);
+    assert.ok(hits.includes("https://" + host + "/"));
+    assert.equal(hits.includes("https://" + host + "/about"), aboutAllowed);
+  }
+});
+
 test("tries lower-ranked published addresses after a null MX", async () => {
   const { hits, search } = fixture("mx-fallback.test", {
     "/": '<p>Contact <a href="mailto:hello@mx-fallback.test">hello@mx-fallback.test</a> or info@gmail.com.</p>',
@@ -174,5 +188,21 @@ test("deep search accepts only published text, mailto links and structured data"
     '<meta content="support@HOST" itemprop="email">',
   ]) {
     assert.equal((await fixture(host, { "/": hidden + markup.replaceAll("HOST", host) }).search()).email, "support@" + host);
+  }
+});
+
+test("deep search skips addresses hidden on the element or an ancestor", async () => {
+  const host = "hidden-elements.test";
+  const email = "info@" + host;
+  const link = '<a href="mailto:' + email + '">' + email + '</a>';
+  for (const attribute of ["hidden", 'aria-hidden="TRUE"', 'type="HIDDEN"',
+    'style="color:red; DISPLAY : none !important"', 'style="visibility : hidden"']) {
+    const markup = '<div ' + attribute + '><div>' + link + '</div></div>' +
+      '<a ' + attribute + ' href="mailto:' + email + '">' + email + '</a>';
+    const { hits, search } = fixture(host, { "/": markup });
+    assert.equal((await search()).email, undefined, attribute);
+    assert.ok(!hits.some((url) => url.includes("cloudflare-dns")), attribute);
+    const visible = '<p aria-hidden="false">Contact support@' + host + '</p>';
+    assert.equal((await fixture(host, { "/": markup + visible }).search()).email, "support@" + host, attribute);
   }
 });

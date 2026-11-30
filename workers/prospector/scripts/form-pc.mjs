@@ -94,7 +94,6 @@ async function snapshot(page) {
     return {
       html: document.documentElement.outerHTML,
       text,
-      invalid: [...document.querySelectorAll("form [aria-invalid=true]")].some(visible),
       forms: Array.from(document.forms, (form, index) => {
         if (!visible(form)) return null;
         const duplicate = form.cloneNode(true);
@@ -126,13 +125,6 @@ async function snapshot(page) {
   }
   return main;
 }
-
-const platforms = [
-  ["wix", /wixstatic\.com|wixsite\.com|wix-forms/i], ["squarespace", /squarespace\.com|sqs-block-form/i],
-  ["gravity-forms", /gravityforms|gform_wrapper/i], ["wpforms", /wpforms/i], ["contact-form-7", /wpcf7|contact-form-7/i],
-  ["hubspot", /hsforms\.com|hubspot-form/i], ["webflow", /website-files\.com|webflow\.com/i],
-  ["shopify", /cdn\.shopify\.com|myshopify\.com/i], ["wordpress", /wp-content|wp-includes/i],
-];
 
 function makeRobots(context, userAgent) {
   const rules = new Map();
@@ -183,33 +175,13 @@ async function openForm(page, flow, url, robots, site) {
   return report("failed", "page error");
 }
 
-// Hold the browser request until the Worker atomically reserves its dispatch.
-export async function permitFormPost(flow, dispatch, post) {
-  if (flow.usedPost) return null;
-  flow.usedPost = true;
-  const startedAt = Date.now();
-  flow.pendingDispatch = (async () => {
-    flow.dispatched = await Promise.resolve().then(dispatch).catch(() => {
-      flow.dispatchUncertain = true;
-      return false;
-    });
-    // A suspended helper can wake after the Worker has reconciled its stale lock.
-    if (flow.dispatched && Date.now() - startedAt >= 15_000) {
-      flow.dispatchUncertain = true;
-      flow.dispatched = false;
-    }
-    return flow.dispatched ? post() : null;
-  })();
-  return flow.pendingDispatch;
-}
-
-async function prepareBrowser(browser, job) {
+async function prepareBrowser(browser) {
   // Keep Chrome's own UA, including its installed version, and append our identity.
   const probe = await browser.newPage();
   const userAgent = await probe.evaluate((suffix) => navigator.userAgent + suffix, UA_SUFFIX);
   await probe.close();
   const context = await browser.newContext({ userAgent, serviceWorkers: "block", acceptDownloads: false });
-  const flow = { phase: "open", navigation: "", redirect: null, usedPost: false, responseError: false, bot: null };
+  const flow = { phase: "open", navigation: "", redirect: null, bot: null };
   const robots = makeRobots(context, userAgent);
   await context.routeWebSocket("**/*", (socket) => socket.close());
   const page = await context.newPage();
@@ -220,9 +192,8 @@ async function prepareBrowser(browser, job) {
     try { document = request.isNavigationRequest() && request.frame() === page.mainFrame(); } catch { /* early frame */ }
     flow.bot ||= botCheck(request.url());
     if (flow.bot) return route.abort();
-    const read = ["GET", "HEAD"].includes(request.method());
-    if (flow.phase === "fill" || (flow.phase === "open" && !read)) return route.abort();
-    if (flow.phase === "open" && document) {
+    if (flow.phase === "fill" || !["GET", "HEAD"].includes(request.method())) return route.abort();
+    if (document) {
       if (request.url() !== flow.navigation) return route.abort();
       try {
         const response = await route.fetch({ maxRedirects: 0, timeout: 8000 });
@@ -240,104 +211,19 @@ async function prepareBrowser(browser, job) {
         return route.abort().catch(() => {});
       }
     }
-    if (flow.phase === "submit" && (document || !read)) {
-      const url = safeUrl(request.url(), job.site);
-      if (!url || (!read && request.method() !== "POST")) return route.abort();
-      // Handle HTTP redirects explicitly to prevent re-posts to 307/308 targets.
-      try {
-        const fetchOnce = () => route.fetch({ maxRedirects: 0, timeout: 9000 });
-        const response = read ? await fetchOnce() : await permitFormPost(flow, flow.dispatch, fetchOnce);
-        if (!response) return route.abort();
-        try {
-          const headers = response.headers();
-          flow.bot ||= headers["cf-mitigated"] === "challenge" ? "Cloudflare challenge" : null;
-          const location = headers.location;
-          const status = response.status();
-          if (status >= 300 && status < 400 && location) {
-            const target = safeUrl(location, job.site, url);
-            if (!target || ([307, 308].includes(status) && !read) || await robots(target)) {
-              flow.responseError = true;
-              return await route.abort();
-            }
-            // A form document can redirect, but Chromium must not follow a chain without our checks.
-            if (document) {
-              target.hash = "";
-              flow.redirect = target.href;
-              return await route.abort();
-            }
-            if (!read) {
-              // Redirecting an AJAX POST makes its final effect unclear. Keep the attempt single.
-              return await route.fulfill({ status: 204 });
-            }
-          }
-          if (status >= 400) flow.responseError = true;
-          return await route.fulfill({ response });
-        } finally { await response.dispose(); }
-      } catch {
-        flow.responseError = true;
-        return route.abort().catch(() => {});
-      }
-    }
     return route.continue();
   });
   return { context, page, robots, flow };
 }
 
-const confirmation = /\b(?:thank you|thanks) (?:for (?:contacting|reaching out|your (?:message|inquiry|submission))|we (?:received|have received|got))|\b(?:message|inquiry|form) (?:was |has been )?(?:sent|submitted|received)\b|(?:^|[.!?]\s+)(?:thank you|thanks)(?=[.!]|$)/im;
-const formError = /\b(?:something went wrong|submission failed|there (?:was|is) an error|unable to send|could not send|please (?:try again|correct the following))\b/i;
-
-export async function submitOnce(page, submit, flow, before, startUrl, fields, approve) {
-  const queued = () => report("queued", null, fields);
-  const unconfirmed = (reason = "confirmation unavailable") => report("unconfirmed", reason, fields);
-  try {
-    const initial = new URL(startUrl);
-    if (!await approve().catch(() => false)) return queued();
-    const deadline = Date.now() + 15_000;
-    let sent = false;
-    flow.phase = "submit";
-    await submit.click({ timeout: 3500 });
-    while (Date.now() < deadline && !flow.bot && !flow.responseError && flow.dispatched !== false) {
-      if (flow.redirect) {
-        const target = flow.redirect;
-        flow.redirect = null;
-        const response = await page.goto(target, { waitUntil: "domcontentloaded", timeout: Math.max(1, deadline - Date.now()) });
-        if (response?.ok() && !flow.redirect) sent = true;
-      }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0 || flow.bot || flow.responseError) break;
-      const state = await Promise.race([snapshot(page).catch(() => null), delay(remaining, null, { ref: false })]);
-      flow.bot ||= state && botCheck(state.html);
-      if (state) {
-        const current = safeUrl(page.url(), hostOf(startUrl));
-        const navigated = current && (current.pathname + current.search !== initial.pathname + initial.search);
-        if (navigated || (confirmation.test(state.text) && !confirmation.test(before.text))) sent = true;
-        if ((state.invalid && !before.invalid) || (formError.test(state.text) && !formError.test(before.text))) flow.responseError = true;
-      }
-      if (!flow.bot && !flow.responseError) await delay(Math.max(0, Math.min(300, deadline - Date.now())));
-    }
-    await flow.pendingDispatch?.catch(() => {});
-    if (flow.dispatchUncertain) return unconfirmed();
-    if (!flow.dispatched) return queued();
-    if (flow.bot) return unconfirmed(flow.bot);
-    if (flow.responseError) return unconfirmed();
-    return report(sent ? "submitted" : "unconfirmed", null, fields);
-  } catch {
-    await flow.pendingDispatch?.catch(() => {});
-    // Even a click timeout can happen after the browser has dispatched the submission.
-    return flow.dispatched || flow.dispatchUncertain ? unconfirmed() : queued();
-  } finally {
-    flow.phase = "fill";
-  }
-}
-
-export async function runFormJob(browser, job, { approve, dispatch, logDir = LOG_DIR } = {}) {
+export async function runFormJob(browser, job, { logDir = LOG_DIR } = {}) {
   const initial = safeUrl(job.url, job.site);
   if (!initial) return report("blocked_policy", "outside business site");
   initial.hash = "";
   const fields = [];
   let context;
   try {
-    const browserTask = await prepareBrowser(browser, job);
+    const browserTask = await prepareBrowser(browser);
     ({ context } = browserTask);
     const { page, flow, robots } = browserTask;
     const openError = await openForm(page, flow, initial, robots, job.site);
@@ -368,7 +254,7 @@ export async function runFormJob(browser, job, { approve, dispatch, logDir = LOG
     const actionBlocked = await robots(action);
     if (actionBlocked) return report("blocked_policy", actionBlocked);
     flow.phase = "fill";
-    if (job.dryRun !== false) await context.setOffline(true);
+    await context.setOffline(true);
 
     const sender = job.sender || {};
     const split = (sender.name || "").split(" ");
@@ -409,23 +295,9 @@ export async function runFormJob(browser, job, { approve, dispatch, logDir = LOG
     if (!ready) {
       return report("blocked_fields", "unsupported required fields", fields);
     }
-    if (job.dryRun !== false) {
-      try { await saveScreenshot(formLocator, job.id, "dry-run", logDir); }
-      catch { return report("failed", "screenshot failed", fields); }
-      return report("dry_run", null, fields);
-    }
-
-    await submit.click({ trial: true });
-    if (flow.bot) return report("blocked_captcha", flow.bot, fields);
-    const platform = platforms.find(([, pattern]) => pattern.test(before.html))?.[0] || null;
-    const details = { id: job.id, claimToken: job.claimToken, host: job.site, platform };
-    flow.dispatch = () => dispatch(details);
-    const outcome = await submitOnce(page, submit, flow, after, page.url(), fields, () => approve(details));
-    if (outcome.state === "submitted" || outcome.state === "unconfirmed") {
-      try { await saveScreenshot(page, job.id, outcome.state, logDir); }
-      catch { console.error("Form " + job.id + " confirmation screenshot failed"); }
-    }
-    return outcome;
+    try { await saveScreenshot(formLocator, job.id, "dry-run", logDir); }
+    catch { return report("failed", "screenshot failed", fields); }
+    return report("dry_run", null, fields);
   } catch {
     return report("failed", "page error", fields);
   } finally {
@@ -458,24 +330,14 @@ async function start(once) {
         await writeFile(file, fresh + "\n").catch(() => console.error("Could not save the refreshed forms board link."));
       }
       if (job) {
-        const check = async (path, data) => {
-          const response = await call(path, data);
-          if (response.status !== 409 && !response.ok) throw new Error("Form authorization failed.");
-          return response.ok;
-        };
-        const result = await runFormJob(browser, job, {
-          approve: (data) => check("approve", data),
-          dispatch: (data) => check("dispatch", data),
-        });
-        if (result) {
-          let accepted = false;
-          for (let retry = 0; retry < 3 && !accepted; retry++) {
-            if (retry) await delay(2000);
-            accepted = (await call("report", { id: job.id, claimToken: job.claimToken, ...result }).catch(() => null))?.ok;
-          }
-          if (!accepted) throw new Error("Form report rejected.");
+        const result = await runFormJob(browser, job);
+        let accepted = false;
+        for (let retry = 0; retry < 3 && !accepted; retry++) {
+          if (retry) await delay(2000);
+          accepted = (await call("report", { id: job.id, ...result }).catch(() => null))?.ok;
         }
-        const line = [new Date().toISOString(), "form", job.id, result?.state || "deferred", result?.reason, result?.fields.join(", ")].filter(Boolean).join(" ");
+        if (!accepted) throw new Error("Form report rejected.");
+        const line = [new Date().toISOString(), "form", job.id, result.state, result.reason, result.fields.join(", ")].filter(Boolean).join(" ");
         console.log(line);
         try {
           await mkdir(LOG_DIR, { recursive: true });

@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { botCheck, classifyForm, mapFields, policyBlock } from "../../shared/form-check.js";
-import { fixtureVerdict, permitFormPost, submitOnce } from "../scripts/form-pc.mjs";
+import { fixtureVerdict, runFormJob } from "../scripts/form-pc.mjs";
 
 const fixtures = new URL("./fixtures/forms/", import.meta.url);
 const read = (name) => readFileSync(new URL(name + ".html", fixtures), "utf8");
@@ -107,46 +108,71 @@ test("declining vendor, sales and marketing inquiries blocks the whole page", ()
   assert.equal(policyBlock("Meet our solicitors."), null);
 });
 
-test("a click timeout or network error leaves a send unconfirmed after a single attempt", async () => {
-  for (const event of ["click-timeout", "post-network", "redirect-timeout"]) {
-    const flow = { phase: "fill" };
-    const fields = ["message"];
-    let clicks = 0;
-    const submit = { async click() {
-      assert.equal(flow.phase, "submit");
-      clicks++;
-      await permitFormPost(flow, async () => true, async () => {});
-      if (event === "click-timeout") throw new DOMException("Timed out after dispatch", "TimeoutError");
-      if (event === "post-network") flow.responseError = true;
-      if (event === "redirect-timeout") flow.redirect = "https://fixture.test/thanks";
-    } };
-    const page = { async goto() { throw new DOMException("Navigation timed out", "TimeoutError"); } };
-    assert.deepEqual(await submitOnce(page, submit, flow, {}, "https://fixture.test/contact", fields, async () => true),
-      { state: "unconfirmed", reason: "confirmation unavailable", fields }, event);
-    assert.equal(clicks, 1);
-    assert.equal(flow.phase, "fill");
-  }
-});
-
-
-test("the PC checks live mode before clicking and holds the POST for dispatch approval", async () => {
-  for (const stopAt of ["click", "dispatch"]) {
-    const flow = { phase: "fill" }, events = [];
-    const submit = { async click() {
-      events.push("click");
-      assert.equal(flow.phase, "submit");
-      await permitFormPost(flow, async () => {
-        events.push("dispatch check");
-        return false;
-      }, async () => events.push("POST"));
-    } };
-    const approve = async () => {
-      events.push("click check");
-      assert.equal(flow.phase, "fill");
-      return stopAt !== "click";
-    };
-    assert.deepEqual(await submitOnce({}, submit, flow, {}, "https://fixture.test/contact", ["message"], approve),
-      { state: "queued", reason: null, fields: ["message"] });
-    assert.deepEqual(events, stopAt === "click" ? ["click check"] : ["click check", "click", "dispatch check"]);
-  }
+test("the PC helper blocks POSTs and takes an offline preview without clicking Submit", async () => {
+  const url = "https://fixture.test/contact";
+  const html = read("plain-contact");
+  const sender = { name: "Test Sender", email: "sender@fixture.test" };
+  const message = "Fixture message";
+  const fillValues = [];
+  let routeRequest, offline = false, screenshot = false;
+  const probe = (method) => routeRequest({
+    request: () => ({ method: () => method, url: () => url, isNavigationRequest: () => false }),
+    abort: () => "blocked", continue: () => "allowed",
+  });
+  const button = {
+    filter() { return this; },
+    evaluateAll: () => [0],
+    nth: () => ({ elementHandle: () => ({
+      evaluate: () => ({ action: url, method: "post", target: "" }),
+    }) }),
+  };
+  const form = {
+    locator: (selector) => selector === "button, input" ? button : {
+      elementHandles: () => basic.map(() => ({
+        isVisible: () => true, isEnabled: () => true,
+        async fill(value) {
+          assert.equal(offline, true);
+          fillValues.push(value);
+        },
+      })),
+    },
+    evaluate: () => true,
+    async screenshot() { screenshot = true; },
+  };
+  const page = {
+    setDefaultTimeout() {},
+    async goto() {
+      assert.equal(await probe("POST"), "blocked");
+      assert.equal(await probe("GET"), "allowed");
+      return { status: () => 200 };
+    },
+    async waitForLoadState() {},
+    async evaluate() {
+      return { html, text: "", forms: [{ index: 0, html, context: "Contact us" }] };
+    },
+    frames: () => [],
+    locator: () => ({ nth: () => form }),
+  };
+  const browser = {
+    async newPage() { return { evaluate: () => "Fixture UA", close() {} }; },
+    async newContext() {
+      return {
+        request: { get: async () => ({ ok: () => true, text: () => "", async dispose() {} }) },
+        async routeWebSocket() {},
+        async newPage() { return page; },
+        async route(_pattern, handler) { routeRequest = handler; },
+        async setOffline(value) {
+          offline = value;
+          assert.equal(await probe("GET"), "blocked");
+          assert.equal(await probe("POST"), "blocked");
+        },
+        async close() {},
+      };
+    },
+  };
+  const result = await runFormJob(browser, { id: 1, url, site: "fixture.test", sender, message, dryRun: false },
+    { logDir: fileURLToPath(fixtures) });
+  assert.deepEqual(result, { state: "dry_run", reason: null, fields: basic });
+  assert.deepEqual(fillValues, [sender.name, sender.email, message]);
+  assert.equal(screenshot, true);
 });

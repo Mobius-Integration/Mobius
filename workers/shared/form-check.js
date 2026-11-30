@@ -39,7 +39,7 @@ export const FORM_BLOCK_REASONS = [
   "outside business site", "robots disallows path", "robots unavailable", "Page restricts solicitations or commercial inquiries",
   "booking", "reservation", "quote", "intake", "careers", "newsletter", "login", "payment", "other",
   "ambiguous form", "unsupported required fields", "missing sender fields", "form changed", "no safe submit button",
-  "page error", "form error", "helper interrupted", "confirmation unavailable", "screenshot failed", "draft disallowed",
+  "page error", "form error", "helper interrupted", "screenshot failed", "draft disallowed",
 ];
 
 export function botCheck(html) {
@@ -61,7 +61,7 @@ export function policyBlock(pageText) {
 const controlTags = new Set(["input", "textarea", "select", "button"]);
 export const voidTags = new Set("area base br col embed hr img input link meta param source track wbr".split(" "));
 const honeypot = /\b(?:honey\s*pot|hpot|hp|trap|anti\s*spam|spam\s*trap|leave (?:this |the )?(?:field )?(?:blank|empty)|do not fill|don t fill|fax(?: number)?)\b/i;
-export const hidden = (a) => "hidden" in a || "inert" in a || a["aria-hidden"] === "true" ||
+export const hidden = (a) => "hidden" in a || "inert" in a || a["aria-hidden"]?.trim().toLowerCase() === "true" ||
   /(?:^|[;\s])(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:[;\s!]|$))/i.test(a.style || "") ||
   /\b(?:left|top)\s*:\s*-(?:\d{3,})(?:px|rem|em)\b|\bclip-path\s*:\s*inset\(\s*50%/i.test(a.style || "") ||
   /(?:^|\s)(?:hidden|sr-only|visually-hidden|screen-reader-text|d-none|offscreen)(?:\s|$)/i.test(a.class || "");

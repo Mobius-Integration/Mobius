@@ -29,7 +29,7 @@ import { setupDiscord, discordApi, discordSend, saveBotKey } from "./discord.js"
 import { etParts, etToUtc, addDays, sqlTime } from "./outbox-rules.js";
 import { heatmapOptions, heatmapPaths, isHeatmapPath, loadHeatmap, renderHeatmap } from "./heatmap.js";
 
-const ROUTE = /^\/ops\/b\/(\d{9,11})\/([A-Za-z0-9_-]{43})(?:\/(studio\/(?:next|done|fail)|builder\/(?:next|update)|forms(?:\/(?:claim|report|approve|dispatch))?|office\/(?:cleanup|run)|mark|more|auto|discord|say|tasks|task|writeup|brandkit|texture|kit|heatmap(?:\.json)?)(?:\/([A-Za-z0-9_-]{1,80}))?)?\/?$/;
+const ROUTE = /^\/ops\/b\/(\d{9,11})\/([A-Za-z0-9_-]{43})(?:\/(studio\/(?:next|done|fail)|builder\/(?:next|update)|forms(?:\/(?:claim|report))?|office\/(?:cleanup|run)|mark|more|auto|discord|say|tasks|task|writeup|brandkit|texture|kit|heatmap(?:\.json)?)(?:\/([A-Za-z0-9_-]{1,80}))?)?\/?$/;
 const num = (v, dflt, min, max) => Math.min(max, Math.max(min, Number.isFinite(parseInt(v, 10)) ? parseInt(v, 10) : dflt));
 const isGet = (request) => request.method === "GET" || request.method === "HEAD";
 // The page's own script sends JSON. A form on another site can't (that would need a CORS preflight,
@@ -105,23 +105,17 @@ export async function handleOps(request, env) {
     if (sub === "forms") {
       const action = (await request.json().catch(() => null))?.action;
       if (action !== "pause" && action !== "resume") return json(400, { ok: false, error: "Bad request." });
-      try {
-        await metaSet(env.DB, "forms_paused", action === "pause" ? "1" : null);
-        return json(200, { ok: true });
-      } catch (error) {
-        if (!String(error?.message).includes("Form dispatch in progress")) throw error;
-        return json(409, { ok: false, error: "A form is dispatching. Try pausing again in a moment." });
-      }
+      await metaSet(env.DB, "forms_paused", action === "pause" ? "1" : null);
+      return json(200, { ok: true });
     }
-    const { approveForm, claimForm, dispatchForm, formAgentAuthorized, reportForm } = await import("./forms.js");
+    const { claimForm, formAgentAuthorized, reportForm } = await import("./forms.js");
     if (!await formAgentAuthorized(request, env.DB)) return json(404, { ok: false, error: "Not found." });
     if (sub === "forms/claim") {
       const fresh = Number(m[1]) * 1000 - Date.now() < 15 * 86400 * 1000 ? await boardUrl(env) : null;
       return json(200, { job: await claimForm(env), fresh });
     }
     const body = await request.json().catch(() => null);
-    const action = sub === "forms/approve" ? approveForm : sub === "forms/dispatch" ? dispatchForm : reportForm;
-    const ok = typeof body?.claimToken === "string" && await action(env, body);
+    const ok = await reportForm(env, body);
     return json(ok ? 200 : 409, { ok });
   }
 
@@ -366,7 +360,7 @@ async function loadBoard(env) {
     db.prepare(`SELECT
       (SELECT value FROM meta WHERE key = 'forms_paused') AS forms_paused,
       (SELECT COUNT(*) FROM form_jobs f JOIN prospects p ON p.id = f.prospect_id WHERE f.state = 'queued' AND ${CONTACT_ROUTE_OPEN}) AS forms_queued,
-      (SELECT COUNT(*) FROM form_jobs f JOIN prospects p ON p.id = f.prospect_id WHERE f.state IN ('submitted','unconfirmed') AND ${CONTACT_ROUTE_OPEN}) AS forms_sent,
+      (SELECT COUNT(*) FROM form_jobs f JOIN prospects p ON p.id = f.prospect_id WHERE f.state = 'dry_run' AND ${CONTACT_ROUTE_OPEN}) AS forms_dry,
       (SELECT COUNT(*) FROM deep_search d JOIN prospects p ON p.id = d.prospect_id WHERE d.state IN ('queued','searching') AND ${CONTACT_ROUTE_OPEN}) AS deep_waiting,
       (SELECT COUNT(*) FROM deep_search d JOIN prospects p ON p.id = d.prospect_id WHERE d.state = 'found' AND ${CONTACT_ROUTE_OPEN}) AS deep_found`),
   ]);
@@ -642,7 +636,7 @@ ${env.DISCORD_APP_ID && env.DISCORD_PUBLIC_KEY ? `<div class="row"><label for="d
 ${[["today","Today",0], ["need-you","Need you",needYou.length], ["replies","Replies",replyCount], ["outreach","Outreach",0], ["prospects","Prospects",0], ["results","Results",0], ["site-traffic","Site traffic",0], ["how","How it works",0]].map(([id,label,count]) => `<button class="tab" id="tab-${id}" role="tab" aria-selected="false" aria-controls="panel-${id}" tabindex="-1" data-tab="${id}">${label}${count ? ` <span class="tab-count">${count}</span>` : ""}</button>`).join("")}
 </nav>
 <div class="tab-panel" id="panel-today" role="tabpanel" aria-labelledby="tab-today">${autoPanel(sum, contacts.forms_paused === "1", "h-auto")}
-<p class="muted">Forms: ${contacts.forms_queued || 0} queued, ${contacts.forms_sent || 0} sent · Deeper search: ${contacts.deep_waiting || 0} waiting, ${contacts.deep_found || 0} found</p>
+<p class="muted">Forms: ${contacts.forms_queued || 0} queued, ${contacts.forms_dry || 0} dry runs · Deeper search: ${contacts.deep_waiting || 0} waiting, ${contacts.deep_found || 0} found</p>
 ${queued.length ? `<section aria-labelledby="h-queued"><h2 id="h-queued">Sending automatically</h2><p class="muted">These go out by themselves at the time shown, after a fresh look at their site. Tap Cancel this send to take one back.</p>${queued.map((r) => card(r, env, platform, ctx)).join("\n")}</section>` : `<p class="empty">Nothing is scheduled to send right now.</p>`}</div>
 <div class="tab-panel" id="panel-need-you" role="tabpanel" aria-labelledby="tab-need-you"><section aria-labelledby="h-ready"><h2 id="h-ready">Need you</h2>${needYou.length ? needYou.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">No emails are held for review.</p>`}</section></div>
 <div class="tab-panel" id="panel-replies" role="tabpanel" aria-labelledby="tab-replies">${repliedDone.length ? `<section aria-labelledby="h-replies"><h2 id="h-replies">Replies and write-ups</h2>${repliedDone.map((r) => card(r, env, platform, ctx)).join("\n")}</section>` : `<p class="empty">No recent replies or write-ups.</p>`}</div>

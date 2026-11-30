@@ -100,7 +100,8 @@ function addJsonLdEmails(list, json, at) {
 const RAW_CONTACT_TAGS = new Set(["script", "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes"]);
 const HIDDEN_CONTACT_TAGS = new Set(["template", "noscript", "svg", "canvas", "select"]);
 
-// Walk the fetched markup without executing scripts. Preserve text offsets for the designer-credit filter.
+// Walk the fetched markup without executing scripts or reading external stylesheets.
+// Preserve text offsets for the designer-credit filter.
 function publishedEmailCandidates(html) {
   const list = [], stack = [], text = [];
   const tokens = /<!--[\s\S]*?(?:--!?>|$)|<[!?][^>]*(?:>|$)|<\/?([a-z][\w:-]*)(?=[\s/>])((?:[^"'<>]|"[^"]*"|'[^']*')*)>|<\/?[a-z][\s\S]*$|[^<]+|</gi;
@@ -120,7 +121,8 @@ function publishedEmailCandidates(html) {
       if (end >= 0) stack.length = end;
     } else {
       const attrs = attributes(attrText);
-      const invisible = parent?.hidden || hidden(attrs) || HIDDEN_CONTACT_TAGS.has(tag) ||
+      const invisible = parent?.hidden || hidden(attrs) || attrs.type?.trim().toLowerCase() === "hidden" ||
+        HIDDEN_CONTACT_TAGS.has(tag) ||
         Object.hasOwn(attrs, "data-cfemail") || /\/cdn-cgi\/l\/email-protection/i.test(attrs.href || "");
       if (tag === "plaintext") break;
       if (RAW_CONTACT_TAGS.has(tag)) {
@@ -247,7 +249,7 @@ export const hasContactForm = (html) => /<form\b[\s\S]*?(type\s*=\s*["']?email|<
 
 // robots.txt: may our crawler fetch this path? The group for our own name wins over "*"; the longest
 // matching rule wins; Allow beats Disallow on a tie. No file or no rules: allowed.
-export function robotsAllows(robotsText, path, agent = "mobiusprospector", normalize = (value) => value) {
+export function robotsAllows(robotsText, path, normalize = (value) => value) {
   const groups = [];
   let cur = null;
   for (const raw of String(robotsText || "").split(/\r?\n/)) {
@@ -261,7 +263,7 @@ export function robotsAllows(robotsText, path, agent = "mobiusprospector", norma
       cur.agents.push(v.toLowerCase());
     } else if (cur && (f === "allow" || f === "disallow")) cur.rules.push([f, v]);
   }
-  const own = groups.filter((g) => g.agents.some((a) => a !== "*" && agent.includes(a)));
+  const own = groups.filter((g) => g.agents.includes("mobiusprospector"));
   const use = own.length ? own : groups.filter((g) => g.agents.includes("*"));
   const normalized = normalize(path);
   let best = null;

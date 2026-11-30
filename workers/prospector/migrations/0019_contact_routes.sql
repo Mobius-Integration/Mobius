@@ -8,7 +8,6 @@ CREATE TABLE form_jobs (
   form_url TEXT NOT NULL,
   site_key TEXT,
   form_site_key TEXT,
-  claim_token TEXT,
   state TEXT NOT NULL DEFAULT 'queued',
   reason TEXT,
   fields TEXT,
@@ -30,30 +29,3 @@ CREATE TABLE deep_search (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX idx_deep_search_state ON deep_search(state);
-
--- Flag changes revoke undispatched approvals. An in-flight POST owns the dispatch
--- lock until its result is recorded or the interrupted claim is reconciled.
-CREATE TRIGGER forms_stop_insert AFTER INSERT ON meta
-WHEN (NEW.key = 'forms_live' AND NEW.value IS NOT '1') OR (NEW.key = 'forms_paused' AND NEW.value = '1')
-BEGIN
-  SELECT RAISE(ABORT, 'Form dispatch in progress')
-    WHERE EXISTS (SELECT 1 FROM form_jobs WHERE reason = 'live_started');
-  UPDATE form_jobs SET state = 'queued', reason = NULL, claim_token = NULL, claimed_at = NULL
-    WHERE state = 'claimed' AND reason IN ('live_claim', 'live_approved');
-END;
-CREATE TRIGGER forms_stop_update AFTER UPDATE ON meta
-WHEN (NEW.key = 'forms_live' AND NEW.value IS NOT '1') OR (NEW.key = 'forms_paused' AND NEW.value = '1') OR (OLD.key = 'forms_live' AND NEW.key <> OLD.key)
-BEGIN
-  SELECT RAISE(ABORT, 'Form dispatch in progress')
-    WHERE EXISTS (SELECT 1 FROM form_jobs WHERE reason = 'live_started');
-  UPDATE form_jobs SET state = 'queued', reason = NULL, claim_token = NULL, claimed_at = NULL
-    WHERE state = 'claimed' AND reason IN ('live_claim', 'live_approved');
-END;
-CREATE TRIGGER forms_stop_delete AFTER DELETE ON meta
-WHEN OLD.key = 'forms_live'
-BEGIN
-  SELECT RAISE(ABORT, 'Form dispatch in progress')
-    WHERE EXISTS (SELECT 1 FROM form_jobs WHERE reason = 'live_started');
-  UPDATE form_jobs SET state = 'queued', reason = NULL, claim_token = NULL, claimed_at = NULL
-    WHERE state = 'claimed' AND reason IN ('live_claim', 'live_approved');
-END;

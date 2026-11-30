@@ -6,8 +6,8 @@ import worker from "../src/index.js";
 import { handleOps } from "../src/board.js";
 import { runDeepSearch } from "../src/deep-search.js";
 import { COMPLIANCE_PREFIX, countReady, footerText } from "../src/digest.js";
-import { fillQueue, matchFormReply, metaSet, outboxTick, scheduleFollowups } from "../src/outbox.js";
-import { approveForm, claimForm, dispatchForm, formActivityLine, reportForm } from "../src/forms.js";
+import { fillQueue, matchFormReply, metaSet, outboxTick } from "../src/outbox.js";
+import { claimForm, formActivityLine, reportForm } from "../src/forms.js";
 import { formSiteKey } from "../src/form-sites.js";
 import { routeContacts, sendToDeepSearch } from "../src/routes.js";
 import { boardPath } from "../src/tokens.js";
@@ -64,8 +64,8 @@ function fixture(t) {
       VALUES (?, date('now'), 'Saved draft', ?, ?, ?, ?, ?)`)
       .run(id, "Existing body\n\n" + footerText(env), auto, email, url, url ? 1 : 0).lastInsertRowid;
   }
-  function form(name, { website, finalHost } = {}) {
-    const pid = prospect(name, { status: "digested", form: 1, website, domain: website && new URL(website).hostname });
+  function form(name, { website, finalHost, domain } = {}) {
+    const pid = prospect(name, { status: "digested", form: 1, website, domain: domain || (website && new URL(website).hostname) });
     const site = finalHost || name.toLowerCase().replaceAll(" ", "-") + ".test";
     const url = "https://" + site + "/contact";
     if (finalHost) sqlite.prepare("UPDATE checks SET final_url = ? WHERE prospect_id = ?").run("https://" + finalHost, pid);
@@ -88,14 +88,15 @@ function fixture(t) {
   return { env, sqlite, messages, prospect, outreach, form, connect, board, row };
 }
 
-test("0019 adds the contact route schema and form mode guards", (t) => {
+test("0019 defines the dry-run contact route schema", (t) => {
   const { sqlite } = fixture(t);
   const names = (table) => sqlite.prepare("PRAGMA table_info(" + table + ")").all().map(({ name }) => name);
   assert.deepEqual(names("prospects").slice(-2), ["c_route", "c_email_source"]);
-  assert.deepEqual(names("form_jobs").slice(4, 7), ["site_key", "form_site_key", "claim_token"]);
+  assert.deepEqual(names("form_jobs"), ["id", "prospect_id", "outreach_id", "form_url", "site_key", "form_site_key",
+    "state", "reason", "fields", "run_at", "claimed_at", "done_at", "created_at"]);
   assert.ok(names("deep_search").includes("sources_tried"));
-  assert.deepEqual(sqlite.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'forms_stop_%' ORDER BY name")
-    .all().map(({ name }) => name), ["forms_stop_delete", "forms_stop_insert", "forms_stop_update"]);
+  assert.deepEqual(sqlite.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'meta'")
+    .all().map(({ name }) => name), []);
 });
 
 test("route selection preserves usable email and queues only plausible, unsuppressed contacts", async (t) => {
@@ -239,7 +240,7 @@ test("Need you shows held emails only and Today shows contact route counts", asy
   assert.doesNotMatch(html, /Parked Shop|No Route Shop|Checked Without Route/);
   assert.match(html, /<strong>0<\/strong> queued.*<strong>1<\/strong> held for you/);
   assert.match(html, /1 more checked prospect and 0 partners/);
-  assert.match(html, /Forms: 1 queued, 0 sent · Deeper search: 1 waiting, 0 found/);
+  assert.match(html, /Forms: 1 queued, 0 dry runs · Deeper search: 1 waiting, 0 found/);
   assert.doesNotMatch(html, /\d no route/);
 });
 
@@ -297,7 +298,7 @@ test("Get more, fillQueue and the weekday digest exclude no-route and parked pro
 const sendTime = (hhmm) => new Date("2026-11-30T" + hhmm + ":00Z");
 const outcome = (id, state, reason = null) => ({ id, state, reason, fields: ["message"] });
 
-test("forms claim only one due job and enforce token, weekdays, Eastern hours, pause, and the dry-run cap", async (t) => {
+test("forms claim only one due job and enforce agent auth, pause, spacing, and the daily cap", async (t) => {
   const { env, sqlite, row, form, connect, board } = fixture(t);
   await connect();
   const first = form("First Form"), second = form("Second Form");
@@ -321,7 +322,6 @@ test("forms claim only one due job and enforce token, weekdays, Eastern hours, p
   assert.equal(await claimForm(env, sendTime("14:30")), null);
   assert.equal((await request("/forms", { action: "resume" })).status, 200);
   assert.match(await (await board()).text(), /Pause forms/);
-  assert.equal(row("SELECT value FROM meta WHERE key = 'forms_live'"), undefined);
 
   const claims = await Promise.all([claimForm(env, sendTime("14:30")), claimForm(env, sendTime("14:30"))]);
   const job = claims.find(Boolean);
@@ -334,21 +334,24 @@ test("forms claim only one due job and enforce token, weekdays, Eastern hours, p
   assert.match(job.message, /mario@mobiusintegration\.com/);
   assert.match(job.message, /Reply 'no' and I won't reach out again/);
   assert.doesNotMatch(job.message, /mailing address|marketing email/);
-  const details = { id: first.id, host: first.site, claimToken: job.claimToken };
-  assert.equal((await request("/forms/report", { ...outcome(first.id, "submitted"), claimToken: job.claimToken }, "fixture-token")).status, 409);
-  assert.equal((await request("/forms/authorize", details, "fixture-token")).status, 404);
-  assert.equal((await request("/forms/approve", details, "fixture-token")).status, 409);
-  assert.equal((await request("/forms/dispatch", details, "fixture-token")).status, 409);
-  assert.equal((await request("/forms/dispatch", details, "wrong-token")).status, 404);
-  assert.equal(await reportForm(env, outcome(first.id, "dry_run"), sendTime("14:30")), true);
-  assert.equal(await reportForm(env, outcome(first.id, "dry_run"), sendTime("14:30")), true);
+  for (const state of ["submitted", "unconfirmed", "queued", ["blocked_policy"]]) {
+    assert.equal(await reportForm(env, outcome(first.id, state), sendTime("14:31")), false);
+    assert.equal((await request("/forms/report", outcome(first.id, state), "fixture-token")).status, 409);
+  }
+  for (const path of ["authorize", "approve", "dispatch"]) {
+    assert.equal((await request("/forms/" + path, { id: first.id }, "fixture-token")).status, 404);
+  }
+  assert.equal((await request("/forms", { action: "pause" })).status, 200);
+  assert.equal(row("SELECT state FROM form_jobs WHERE id = ?", first.id).state, "claimed");
+  assert.equal(await reportForm(env, outcome(first.id, "dry_run"), sendTime("14:31")), true);
+  assert.equal((await request("/forms/report", outcome(first.id, "dry_run"), "fixture-token")).status, 200);
+  assert.equal((await request("/forms", { action: "resume" })).status, 200);
   assert.equal(row("SELECT status FROM prospects WHERE id = ?", first.pid).status, "digested");
   assert.equal(row("SELECT founder_status FROM outreach WHERE id = ?", first.oid).founder_status, "drafted");
   assert.equal(row("SELECT fields FROM form_jobs WHERE id = ?", first.id).fields, '["message"]');
-  assert.equal(await claimForm({ ...env, FORMS_DAILY_CAP: "1" }, sendTime("14:31")), null);
-  const forcedEnv = { ...env, FORMS_DRY_RUN: "1" };
-  await metaSet(env.DB, "forms_live", "1");
-  assert.equal((await claimForm(forcedEnv, sendTime("14:31"))).dryRun, true);
+  assert.equal(await claimForm(env, sendTime("14:45")), null);
+  assert.equal(await claimForm({ ...env, FORMS_DAILY_CAP: "1" }, sendTime("14:46")), null);
+  assert.equal((await claimForm(env, sendTime("14:46"))).id, second.id);
 });
 
 test("a report routes all stop outcomes to deeper search without recording a send", async (t) => {
@@ -361,160 +364,73 @@ test("a report routes all stop outcomes to deeper search without recording a sen
     ["blocked_captcha", "hCaptcha", "captcha"], ["blocked_fields", "unsupported required fields", "fields"],
     ["blocked_policy", "robots disallows path", "policy"], ["failed", "page error", "failed"],
   ];
-  for (const [state, reason, why] of states) {
+  for (const [i, [state, reason, why]] of states.entries()) {
+    const now = sendTime(["15:00", "15:15", "15:30", "15:45"][i]);
     const task = form(why);
-    assert.equal((await claimForm(env, sendTime("15:00"))).id, task.id);
-    assert.equal(await reportForm(env, { ...outcome(task.id, state, reason), fields: ["private@fixture.test"] }, sendTime("15:00")), false);
-    assert.equal(await reportForm(env, outcome(task.id, state, reason), sendTime("15:00")), true);
-    assert.equal(await reportForm(env, outcome(task.id, state, reason), sendTime("15:00")), true);
+    assert.equal((await claimForm(env, now)).id, task.id);
+    assert.equal(await reportForm(env, { ...outcome(task.id, state, reason), fields: ["private@fixture.test"] }, now), false);
+    assert.equal(await reportForm(env, outcome(task.id, state, reason), now), true);
+    assert.equal(await reportForm(env, outcome(task.id, state, reason), now), true);
     assert.equal(row("SELECT why FROM deep_search WHERE prospect_id = ?", task.pid).why, why);
     assert.equal(row("SELECT sent_at FROM outreach WHERE id = ?", task.oid).sent_at, null);
   }
-  assert.match(await formActivityLine(env.DB, "2026-11-30 00:00:00", "2026-12-01 00:00:00"), /0 sent, 0 dry runs, 1 stopped at a bot check/);
+  assert.match(await formActivityLine(env.DB, "2026-11-30 00:00:00", "2026-12-01 00:00:00"), /0 dry runs, 1 stopped at a bot check/);
   assert.equal(await formActivityLine(env.DB, "2026-12-01 00:00:00", "2026-12-02 00:00:00"), "");
 });
 
-const liveDetails = (row, job, platform = null) => ({
-  id: job.id, host: job.site, platform, claimToken: row("SELECT claim_token FROM form_jobs WHERE id = ?", job.id).claim_token,
-});
-
-test("pausing or clearing live mode revokes approval, and dispatch serializes with both controls", async (t) => {
-  const { env, row, form, board } = fixture(t);
-  await metaSet(env.DB, "forms_live", "1");
-  const job = form("Mode Check");
-  const now = sendTime("14:30");
-
-  for (const [key, stop, resume] of [["forms_paused", "1", null], ["forms_live", "0", "1"], ["forms_live", null, "1"]]) {
-    await claimForm(env, now);
-    const revoked = liveDetails(row, job);
-    assert.equal(await approveForm(env, revoked, now), true);
-    await metaSet(env.DB, key, stop);
-    assert.equal(row("SELECT state FROM form_jobs WHERE id = ?", job.id).state, "queued");
-    assert.equal(await dispatchForm(env, revoked, now), false);
-    await metaSet(env.DB, key, resume);
-    assert.equal((await claimForm(env, now)).id, job.id);
-    assert.equal(await dispatchForm(env, revoked, now), false);
-    assert.equal(await reportForm(env, { ...outcome(job.id, "queued"), claimToken: revoked.claimToken }, now), true);
-    assert.equal(row("SELECT reason FROM form_jobs WHERE id = ?", job.id).reason, "live_claim");
-    const current = liveDetails(row, job);
-    await metaSet(env.DB, key, stop);
-    assert.equal(await approveForm(env, current, now), false);
-    await metaSet(env.DB, key, resume);
-  }
-
-  await claimForm(env, now);
-  const details = liveDetails(row, job);
-  assert.equal(await approveForm(env, details, now), true);
-  assert.deepEqual((await Promise.all([dispatchForm(env, details, now), dispatchForm(env, details, now)])).sort(), [false, true]);
-  await assert.rejects(metaSet(env.DB, "forms_live", null), /Form dispatch in progress/);
-  const pause = () => board("/forms", "POST", { action: "pause" });
-  assert.equal((await pause()).status, 409);
-  assert.equal(row("SELECT value FROM meta WHERE key = 'forms_paused'"), undefined);
-  assert.equal(row("SELECT sent_at FROM outreach WHERE id = ?", job.oid).sent_at, null);
-  assert.equal(await reportForm(env, { ...outcome(job.id, "unconfirmed"), claimToken: details.claimToken }, now), true);
-  assert.equal((await pause()).status, 200);
-  await metaSet(env.DB, "forms_live", null);
-});
-
-test("business site keys block duplicate forms across prospects after an intervening dispatch", async (t) => {
+test("business site keys block duplicate forms across prospects after an intervening dry run", async (t) => {
   const { env, row, sqlite, form, prospect, outreach } = fixture(t);
-  await metaSet(env.DB, "forms_live", "1");
-  const first = form("First Record", { website: "https://www.business.co.uk", finalHost: "contact.business.co.uk" });
+  const first = form("First Record", { website: "https://www.business.test", finalHost: "contact.forms.test", domain: "contact.forms.test" });
   const other = form("Unrelated");
-  const duplicate = form("Second Record", { website: "https://staff.business.co.uk", finalHost: "contact.business.co.uk" });
-  assert.equal(first.url, duplicate.url);
+  const duplicate = form("Second Record", { website: "https://staff.business.test", finalHost: "staff.business.test" });
+  const redirected = form("Redirected Record", { website: "https://another.test", finalHost: "staff.forms.test", domain: "staff.forms.test" });
   assert.deepEqual({ ...row("SELECT site_key, form_site_key FROM form_jobs WHERE id = ?", first.id) },
-    { site_key: "business.co.uk", form_site_key: "business.co.uk" });
-  assert.equal(formSiteKey("https://form.tenant.github.io"), "tenant.github.io");
-  assert.equal(formSiteKey("https://www.city.kawasaki.jp."), "city.kawasaki.jp");
+    { site_key: "business.test", form_site_key: "forms.test" });
+  assert.equal(formSiteKey("https://form.tenant.github.io"), "github.io");
+  assert.equal(formSiteKey("https://www.example.co.uk"), "co.uk");
   for (const [job, at] of [[first, "14:30"], [other, "14:46"]]) {
     const now = sendTime(at);
     assert.equal((await claimForm(env, now)).id, job.id);
-    const details = liveDetails(row, job);
-    assert.equal(await approveForm(env, details, now), true);
-    assert.equal(await dispatchForm(env, details, now), true);
     if (job === first) {
-      const late = prospect("During Dispatch", { form: 1, domain: "contact.business.co.uk", website: "https://contact.business.co.uk" });
+      const late = prospect("During Preview", { status: "digested", form: 1, domain: "preview.forms.test", website: "https://preview.forms.test" });
+      outreach(late, { url: "https://preview.forms.test/contact" });
       await routeContacts(env, { now });
       assert.equal(row("SELECT id FROM form_jobs WHERE prospect_id = ?", late), undefined);
     }
-    assert.equal(await reportForm(env, outcome(job.id, job === first ? "unconfirmed" : "submitted"), now), true);
+    assert.equal(await reportForm(env, outcome(job.id, "dry_run"), now), true);
   }
   const now = sendTime("15:02");
   assert.equal(await claimForm(env, now), null);
-  sqlite.prepare("UPDATE form_jobs SET state = 'claimed', claim_token = ?, claimed_at = '2026-11-30 15:02:00', reason = 'live_claim' WHERE id = ?")
-    .run(crypto.randomUUID(), duplicate.id);
-  assert.equal(await approveForm(env, liveDetails(row, duplicate), now), false);
+  for (const job of [duplicate, redirected]) {
+    assert.equal(row("SELECT state FROM form_jobs WHERE id = ?", job.id).state, "queued");
+  }
 
   const suppressed = form("Suppressed Before Claim", { website: "https://shop.blocked.test", finalHost: "shop.blocked.test" });
   sqlite.exec("INSERT INTO suppression (value) VALUES ('BLOCKED.test.')");
   assert.equal(await claimForm(env, now), null);
   assert.equal(row("SELECT state FROM form_jobs WHERE id = ?", suppressed.id).state, "queued");
-  const late = prospect("Late Form", { status: "digested", form: 1, domain: "business.co.uk", website: "https://www.business.co.uk" });
+  const late = prospect("Late Form", { status: "digested", form: 1, domain: "business.test", website: "https://www.business.test" });
   const optedOut = prospect("Suppressed Before Queue", { status: "digested", form: 1, domain: "other.blocked.test", website: "https://other.blocked.test" });
-  outreach(late, { url: "https://www.business.co.uk/contact" });
+  outreach(late, { url: "https://www.business.test/contact" });
   outreach(optedOut, { url: "https://other.blocked.test/contact" });
   await routeContacts(env, { now });
   assert.equal(row("SELECT id FROM form_jobs WHERE prospect_id = ?", late), undefined);
   assert.equal(row("SELECT id FROM form_jobs WHERE prospect_id = ?", optedOut), undefined);
-
-  const beforeDispatch = form("Suppressed After Approval", { website: "https://shop.opt-out.test", finalHost: "shop.opt-out.test" });
-  assert.equal((await claimForm(env, now)).id, beforeDispatch.id);
-  const details = liveDetails(row, beforeDispatch);
-  assert.equal(await approveForm(env, details, now), true);
-  sqlite.exec("INSERT INTO suppression (value) VALUES ('opt-out.test')");
-  assert.equal(await dispatchForm(env, details, now), false);
-  assert.equal(row("SELECT state FROM form_jobs WHERE id = ?", beforeDispatch.id).state, "queued");
 });
 
-test("live authorizations enforce spacing, platform rotation, pauses, terminal states and no follow-ups", async (t) => {
-  const { env, row, sqlite, form } = fixture(t);
-  const first = form("Live First"), second = form("Rotated"), third = form("Different");
-  await metaSet(env.DB, "forms_live", "1");
-  assert.equal((await claimForm(env, sendTime("14:30"))).dryRun, false);
-  const allow = async (job, platform, at) => {
-    const details = liveDetails(row, job, platform);
-    return await approveForm(env, details, sendTime(at)) && await dispatchForm(env, details, sendTime(at));
-  };
-  assert.deepEqual(await Promise.all([allow(first, "wix", "14:30"), allow(first, "wix", "14:30")]).then((values) => values.sort()), [false, true]);
-  assert.equal(await reportForm(env, outcome(first.id, "submitted"), sendTime("14:31")), true);
-  assert.equal(await claimForm(env, sendTime("14:45")), null);
-  assert.equal((await claimForm(env, sendTime("14:46"))).id, second.id);
-  assert.equal(await allow(second, "wix", "14:46"), false);
-  assert.equal((await claimForm(env, sendTime("14:46"))).id, third.id);
-  await metaSet(env.DB, "forms_paused", "1");
-  assert.equal(await allow(third, "webflow", "14:46"), false);
-  await metaSet(env.DB, "forms_paused", null);
-  assert.equal((await claimForm(env, sendTime("15:01"))).id, second.id);
-  assert.equal(await allow(second, "wix", "15:01"), false);
-  assert.equal((await claimForm(env, sendTime("15:01"))).id, third.id);
-  assert.equal(await allow(third, "webflow", "15:01"), true);
-  assert.equal(await reportForm(env, outcome(third.id, "unconfirmed"), sendTime("15:02")), true);
-  assert.equal((await claimForm(env, sendTime("15:17"))).id, second.id);
-  sqlite.prepare("INSERT INTO suppression (value) VALUES (?)").run(second.site);
-  assert.equal(await allow(second, "wix", "15:17"), false);
-  for (const job of [first, third]) {
-    assert.equal(row("SELECT status FROM prospects WHERE id = ?", job.pid).status, "sent");
-    assert.deepEqual({ ...row("SELECT sent_via, founder_status, no_followups FROM outreach WHERE id = ?", job.oid) },
-      { sent_via: "form", founder_status: "sent", no_followups: 1 });
-  }
-  sqlite.prepare("UPDATE outreach SET no_followups = 0, contact_email = 'fixture@example.test' WHERE id = ?").run(first.oid);
-  sqlite.prepare("INSERT INTO touches (prospect_id, outreach_id, n, state, due_at, sent_at) VALUES (?, ?, 1, 'sent', '2026-11-30 00:00:00', '2026-11-30 00:00:00')").run(third.pid, third.oid);
-  sqlite.prepare("UPDATE outreach SET no_followups = 0 WHERE id = ?").run(third.oid);
-  assert.equal(await scheduleFollowups(env, new Date("2026-12-08T14:30:00Z")), 0);
-});
-
-test("lost live reports become unconfirmed without making the same business eligible again", async (t) => {
+test("an interrupted dry run fails and goes to deeper search", async (t) => {
   const { env, row, form } = fixture(t);
-  await metaSet(env.DB, "forms_live", "1");
-  const task = form("Interrupted");
-  await claimForm(env, sendTime("14:30"));
-  const details = liveDetails(row, task);
-  assert.equal(await approveForm(env, details, sendTime("14:30")), true);
-  assert.equal(await dispatchForm(env, details, sendTime("14:30")), true);
-  assert.equal(await claimForm(env, sendTime("14:41")), null);
-  assert.equal(row("SELECT state FROM form_jobs WHERE id = ?", task.id).state, "unconfirmed");
-  assert.equal(await claimForm(env, sendTime("15:10")), null);
+  const task = form("Interrupted"), next = form("Next Preview");
+  assert.equal((await claimForm(env, sendTime("14:30"))).id, task.id);
+  assert.equal(await claimForm(env, sendTime("14:39")), null);
+  assert.equal(row("SELECT state FROM form_jobs WHERE id = ?", task.id).state, "claimed");
+  assert.equal(await claimForm(env, sendTime("14:40")), null);
+  assert.deepEqual({ ...row("SELECT state, reason FROM form_jobs WHERE id = ?", task.id) },
+    { state: "failed", reason: "helper interrupted" });
+  assert.equal(row("SELECT why FROM deep_search WHERE prospect_id = ?", task.pid).why, "failed");
+  assert.equal(await reportForm(env, outcome(task.id, "dry_run"), sendTime("14:41")), false);
+  assert.equal(await claimForm({ ...env, FORMS_DAILY_CAP: "1" }, sendTime("14:55")), null);
+  assert.equal((await claimForm(env, sendTime("14:55"))).id, next.id);
 });
 
 test("form replies match the sender's business domain or personal link and a bare no suppresses the domain", async (t) => {

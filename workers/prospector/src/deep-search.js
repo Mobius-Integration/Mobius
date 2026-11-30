@@ -111,7 +111,7 @@ export async function searchOwnSite(p, { fetchImpl = fetch } = {}) {
         robotsUnavailable = true;
         return null;
       }
-      const allowed = (path) => robotsAllows(rules, path, undefined, decodeRobotsPath);
+      const allowed = (path) => robotsAllows(rules, path, decodeRobotsPath);
       if (!allowed(robotsPath(url)) || !allowed(url.pathname + url.search)) return null;
       sources.push(url.href);
       requests++;
