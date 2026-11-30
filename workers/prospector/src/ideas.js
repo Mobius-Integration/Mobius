@@ -132,6 +132,9 @@ async function homeHtml(website, fetchImpl) {
 const HTML_TOKEN = /<!--[\s\S]*?(?:-->|$)|<![^>]*>|<\?[^>]*>|<(script|style)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>[\s\S]*?(?:<\/\1\s*>|$)|<(\/?)([a-z][\w:-]*)((?:[^"'<>]|"[^"]*"|'[^']*')*)>|([^<]+|<)/gi;
 const HTML_ATTRIBUTE = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
 const NON_VISIBLE = new Set(["head", "noscript", "svg", "template", "iframe"]);
+// Opening one of these ends an open element of the same name (and any block ends an open <p>), per HTML parsing.
+const SELF_ENDING = new Set(["p", "li", "dt", "dd", "option", "tr", "td", "th"]);
+const ENDS_P = new Set(["address", "article", "aside", "blockquote", "div", "dl", "fieldset", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "nav", "ol", "p", "pre", "section", "table", "ul"]);
 const VOID_ELEMENTS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
 
 function hidesContent(attributes) {
@@ -154,7 +157,12 @@ function visibleText(html) {
     if (closing) {
       const open = hidden.lastIndexOf(name);
       if (open !== -1) hidden.length = open;
-    } else if (!VOID_ELEMENTS.has(name) && !(name === "svg" && /\/$/.test(attributes))
+      return " ";
+    }
+    // A hidden element ends at its own closing tag or where HTML implicitly ends it, so later visible text survives.
+    const top = hidden[hidden.length - 1];
+    if (top && ((SELF_ENDING.has(name) && top === name) || (top === "p" && ENDS_P.has(name)))) hidden.length -= 1;
+    if (!VOID_ELEMENTS.has(name) && !(name === "svg" && /\/$/.test(attributes))
       && (hidden.length || NON_VISIBLE.has(name) || hidesContent(attributes))) {
       hidden.push(name);
     }
@@ -214,8 +222,12 @@ export function ideasInput(prompt) {
 }
 
 const CLAIM = /\b(?:proven|statistics?|our clients|we(?:['’]ve)? helped|other (?:salons?|studios?|businesses) we|case stud(?:y|ies)|testimonials?|review scores?)\b/i;
-const PATIENT = /\b(?:patients?(?:['’]s?)?[\s-]+(?:records?|charts?|files?|data|information|details?|histor(?:y|ies)|notes?)|charts?|(?:medical|health|clinical|dental) (?:histor(?:y|ies)|records?|data|details?|information|notes?|conditions?|concerns?)|intake (?:data|forms?|details?|information)|symptoms?|diagnos(?:is|es)|medications?|prescriptions?|allerg(?:y|ies)|(?:lab|test|imaging) results?|treatment plans?|chief complaints?|x[- ]?rays?|HIPAA)\b/i;
+const PATIENT = /\b(?:patients?(?:['’]s?)?[\s-]+(?:records?|charts?|files?|data|information|details?|histor(?:y|ies)|notes?)|charts?|(?:medical|health|clinical|dental|patient) (?:histor(?:y|ies)|records?|data|details?|information|notes?|conditions?|concerns?)|intake (?:data|forms?|details?|information)|vitals?|vital signs?|blood[ -](?:pressure|sugar|work|tests?)|heart[ -]?rates?|pulse|weights?|glucose|(?:lab|test|imaging|blood) (?:results?|reports?)|x[- ]?rays?|scans?|imaging|prescriptions?|medications?|meds|allerg(?:y|ies)|diagnos(?:is|es)|symptoms?|treatment (?:notes?|plans?|histor(?:y|ies)|records?)|health (?:histor(?:y|ies)|details?)|measurements?|insurance (?:details?|information|info|cards?|numbers?|claims?)|chief complaints?|HIPAA)\b/i;
 const RESULTS = /\b(?:\d[\d,.]*[\s-]*(?:(?:new|extra|additional|confirmed|qualified|weekly|monthly|daily|repeat|first[ -]time|completed|paid|online|(?:brand|net)[ -]new)[\s-]+)*(?:x|more|fewer|less|times|hours?|minutes?|leads?|reviews?|clients?|customers?|bookings?|no.shows?)\b|(?:save[sd]?|increase[sd]?|reduce[sd]?|boost[sd]?|results?)\s+(?:\w+\s+){0,2}\d)/i;
+// Ideas never need numbers: prices and timelines come from the template, so any digit risks a results claim.
+const DIGIT = /\d/;
+const COUNT_GAIN = /\b(?:a few|a handful of|several|many|dozens?(?: of)?|hundreds?(?: of)?|thousands?(?: of)?|twice as many|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|fifty|hundred)(?:[ -]\w+)?)\s+(?:more|extra|new|happy|loyal|repeat|returning|regular)\s+(?:customers|clients|bookings|members|students|sales|revenue)\b/i;
+const GROWTH = /\b(?:double|triple|increase|boost)\s+(?:your\s+)?(?:sales|revenue|bookings|income)\b/i;
 const LINK = /(?:https?:|ftp:|www\.|[\w.+-]+@[\w.-]+|\b[a-z0-9-]+\.(?:[a-z]{2,24})(?:\/\S*|\b))/i;
 const MARKUP = /(?:<[^>]*>|&(?:#\d+|#x[\da-f]+|[a-z]+);)/i;
 const stripMarkdown = (s) => cleanSpace(s.replace(/^\s*(?:#{1,6}\s+|[-+*]\s+|\d+[.)]\s+)/gm, "").replace(/[*_`~]/g, ""));
@@ -254,7 +266,8 @@ export function ideasOk(raw, ctx = {}) {
     const titleWords = wordCount(title), whatWords = wordCount(what);
     if (titleWords < 2 || titleWords > 8 || whatWords < 8 || whatWords > 45 || titles.has(key)) return null;
     if (/[$%[\]{}]|\bpercent\b|mobiusintegrations/i.test(text) || LINK.test(text) || MARKUP.test(text)
-      || BAD_WORDS.test(text) || CLAIM.test(text) || RESULTS.test(text)
+      || BAD_WORDS.test(text) || CLAIM.test(text) || RESULTS.test(text) || DIGIT.test(text)
+      || COUNT_GAIN.test(text) || GROWTH.test(text)
       || unsupportedTool(text, ctx) || (medical(ctx) && PATIENT.test(text))) return null;
     titles.add(key);
     ideas.push({ title, what, package_id: item.package_id });

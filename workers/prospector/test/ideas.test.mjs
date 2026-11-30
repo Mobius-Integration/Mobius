@@ -77,7 +77,36 @@ test("ideas validator rejects numeric result claims with qualifiers", () => {
     const what = `You can get ${result} each month with automatic reminders.`;
     assert.equal(ideasOk(body(what), ctx), null, what);
   }
-  assert.ok(ideasOk(body("You can send a prep reminder 2 days before bookings for color."), ctx));
+  assert.equal(ideasOk(body("You can send a prep reminder 2 days before bookings for color."), ctx), null);
+});
+
+test("ideas validator rejects broad patient health details for medical categories", () => {
+  for (const what of [
+    "You can email each patient's blood pressure to your front desk after every visit.",
+    "You can send heart rate and weight readings to your team after each appointment.",
+    "You can copy glucose and lab results into the scheduling tool after visits.",
+    "You can forward x-rays and scans to your front desk when patients check in.",
+    "You can text vitals and treatment notes to the hygienist before each cleaning.",
+    "You can save allergies and health history into the booking tool automatically.",
+    "You can share insurance details and measurements with your team after booking.",
+  ]) for (const category of ["dentist", "chiro", "medical"]) assert.equal(ideasOk(body(what), { category }), null, category + ": " + what);
+  assert.ok(ideasOk(body("You can send patients a friendly reminder when it's time to book their cleaning."), { category: "dentist" }));
+  assert.ok(ideasOk(body("You can send a gentle check-in with a booking link when a member's weights class fills up."), ctx));
+});
+
+test("ideas validator rejects any digit, counted gains and growth promises", () => {
+  for (const what of [
+    "You can send a reminder 24 hours before each color appointment.",
+    "You can get thirty happy customers each month with friendly reminders.",
+    "You can get 30 happy customers each month with friendly reminders.",
+    "You can welcome dozens of new clients through your booking tool every week.",
+    "You can bring in twenty more bookings with a friendly nudge to regulars.",
+    "You can double your bookings by nudging regulars when they're due again.",
+    "You can boost your revenue with a friendly nudge whenever a regular is due.",
+    "You can increase sales by sending a friendly note after each appointment.",
+  ]) assert.equal(ideasOk(body(what), ctx), null, what);
+  assert.equal(ideasOk({ ideas: [{ ...good.ideas[0], title: "Book in 3 clicks" }, ...good.ideas.slice(1)] }, ctx), null);
+  assert.ok(ideasOk(body("You can welcome new clients with a friendly prep note once they book color."), ctx));
 });
 
 test("idea drafts group packages, include the last open Saturday and omit the promise", () => {
@@ -218,6 +247,20 @@ test("ideas context excludes hidden content and only matches tool names in visib
   const square = await contextFor(hidden + '<iframe src="https://square.site/book/salon">Resy</iframe>');
   assert.deepEqual(square.tools, ["Square"]);
   assert.equal(square.hasBookingTool, true);
+});
+
+test("hidden elements end at their own close or implicit end so the next visible paragraph survives", async () => {
+  const site = { ...ctx, website: "https://salon.example.test" };
+  const contextFor = (html) => buildIdeasContext(site, {
+    fetchImpl: async (url) => url.endsWith("/robots.txt")
+      ? new Response(null, { status: 404 }) : new Response(html, { headers: { "Content-Type": "text/html" } }),
+  });
+  assert.equal((await contextFor("<p hidden>Booksy<p>Color and keratin")).homepage, "Color and keratin");
+  assert.deepEqual((await contextFor("<p hidden>Booksy<p>Color and keratin")).tools, []);
+  assert.equal((await contextFor("<p hidden>Booksy<div>Color and keratin</div>")).homepage, "Color and keratin");
+  assert.equal((await contextFor("<ul><li hidden>Booksy<li>Balayage</ul>")).homepage, "Balayage");
+  assert.equal((await contextFor("<div hidden><p>Booksy<p>Fresha</div><p>Color and keratin</p>")).homepage, "Color and keratin");
+  assert.equal((await contextFor("<div hidden><div>Booksy</div>Fresha</div><p>Color</p>")).homepage, "Color");
 });
 
 // An in-memory SQL fake exercises binding and transactions without a D1 connection.
