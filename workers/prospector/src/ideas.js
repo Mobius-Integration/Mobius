@@ -77,7 +77,8 @@ const TOOLS = [...BOOKING_TOOLS, ...OTHER_TOOLS].map(([name, url, pageName]) => 
   mention: new RegExp("\\b" + name + "\\b", "i"),
 }));
 const BOOKINGS = new Set(BOOKING_TOOLS.map(([name]) => name));
-const SQUARE_BOOKING = /\bSquare Appointments\b|squareup\.com\/appointments|square\.site\/book|book\.squareup\.com|\bbook(?:ing)?\b.{0,25}\bSquare\b/i;
+const SQUARE_BOOKING_URL = /squareup\.com\/appointments|square\.site\/book|book\.squareup\.com/i;
+const SQUARE_BOOKING_TEXT = /\bSquare Appointments\b|\bbook(?:ing)?\b.{0,25}\bSquare\b/i;
 
 const cleanSpace = (s) => String(s || "").replace(/\s+/g, " ").trim();
 const MEDICAL = /\b(?:med(?:ical|spa)?|dent(?:al|ist(?:ry)?)|ortho(?:dont\w+)?|chiro\w*|therap\w*|physio\w*|health[ _-]?care|clinic)\b/i;
@@ -106,8 +107,7 @@ function publicHome(website) {
 
 async function homeHtml(website, fetchImpl) {
   const home = publicHome(website);
-  const domain = (url) => url.hostname.replace(/^www\./, "");
-  if (!home || await robotsBlocked(domain(home), fetchImpl)) return "";
+  if (!home || await robotsBlocked(home, fetchImpl)) return "";
   const signal = AbortSignal.timeout(8000);
   try {
     let url = home;
@@ -122,18 +122,45 @@ async function homeHtml(website, fetchImpl) {
       const location = res.headers.get("location");
       if (res.status < 300 || res.status >= 400 || !location) break;
       const next = new URL(location, url);
-      if (!publicHome(next.href) || (domain(next) !== domain(url) && await robotsBlocked(domain(next), fetchImpl))) break;
+      if (!publicHome(next.href) || (next.origin !== url.origin && await robotsBlocked(next, fetchImpl))) break;
       url = next;
     }
   } catch { /* a slow or unreadable site is fine */ }
   return "";
 }
 
+const HTML_TOKEN = /<!--[\s\S]*?(?:-->|$)|<![^>]*>|<\?[^>]*>|<(script|style)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>[\s\S]*?(?:<\/\1\s*>|$)|<(\/?)([a-z][\w:-]*)((?:[^"'<>]|"[^"]*"|'[^']*')*)>|([^<]+|<)/gi;
+const HTML_ATTRIBUTE = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+const NON_VISIBLE = new Set(["head", "noscript", "svg", "template", "iframe"]);
+const VOID_ELEMENTS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+
+function hidesContent(attributes) {
+  for (const [, attr, doubleQuoted, singleQuoted, unquoted] of attributes.matchAll(HTML_ATTRIBUTE)) {
+    const name = attr.toLowerCase();
+    const value = (doubleQuoted ?? singleQuoted ?? unquoted ?? "").trim();
+    if (name === "hidden" || (name === "aria-hidden" && /^true$/i.test(value))
+      || (name === "style" && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\s*(?:!\s*important\s*)?(?:;|$)/i.test(value))) return true;
+  }
+  return false;
+}
+
 function visibleText(html) {
-  return cleanSpace(html.replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
-    .replace(/<(head|script|style|noscript|svg|template)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&(?:nbsp|#160);/gi, " ").replace(/&amp;/gi, "&").replace(/&(?:apos|rsquo|#39);/gi, "'")
+  // Track nested tags while skipping a hidden subtree, including tags with the same name as its root.
+  const hidden = [];
+  const text = html.replace(HTML_TOKEN, (_token, _rawTag, closing, tag, attributes, content) => {
+    if (content) return hidden.length ? "" : content;
+    if (!tag) return " ";
+    const name = tag.toLowerCase();
+    if (closing) {
+      const open = hidden.lastIndexOf(name);
+      if (open !== -1) hidden.length = open;
+    } else if (!VOID_ELEMENTS.has(name) && !(name === "svg" && /\/$/.test(attributes))
+      && (hidden.length || NON_VISIBLE.has(name) || hidesContent(attributes))) {
+      hidden.push(name);
+    }
+    return " ";
+  });
+  return cleanSpace(text.replace(/&(?:nbsp|#160);/gi, " ").replace(/&amp;/gi, "&").replace(/&(?:apos|rsquo|#39);/gi, "'")
     .replace(/&(?:quot|ldquo|rdquo|#34);/gi, '"'));
 }
 
@@ -142,10 +169,11 @@ export async function buildIdeasContext({ name, category, kind, city, website, f
   const page = visibleText(html);
   const replyText = emailBody(String(reply || "").slice(0, 600));
   const bookingText = cleanSpace(booking);
-  const tools = TOOLS.filter((tool) => tool.url.test(html) || tool.pageName.test(html) || tool.pageName.test(page)
+  const tools = TOOLS.filter((tool) => tool.url.test(html) || tool.pageName.test(page)
     || tool.mention.test(bookingText)).map((tool) => tool.name);
-  const hasBookingTool = SQUARE_BOOKING.test(html) || SQUARE_BOOKING.test(page) || SQUARE_BOOKING.test(bookingText)
-    || SQUARE_BOOKING.test(replyText) || TOOLS.some((tool) => BOOKINGS.has(tool.name) && tool.name !== "Square"
+  const hasBookingTool = SQUARE_BOOKING_URL.test(html)
+    || [page, bookingText, replyText].some((text) => SQUARE_BOOKING_TEXT.test(text) || SQUARE_BOOKING_URL.test(text))
+    || TOOLS.some((tool) => BOOKINGS.has(tool.name) && tool.name !== "Square"
       && (tools.includes(tool.name) || tool.mention.test(replyText) || tool.pageName.test(replyText) || tool.url.test(replyText)));
   return {
     name: cleanSpace(name), category: cleanSpace(category), type: typeLabel({ category, kind }) || "local business",
@@ -186,8 +214,8 @@ export function ideasInput(prompt) {
 }
 
 const CLAIM = /\b(?:proven|statistics?|our clients|we(?:['’]ve)? helped|other (?:salons?|studios?|businesses) we|case stud(?:y|ies)|testimonials?|review scores?)\b/i;
-const PATIENT = /\b(?:patient (?:records?|charts?|files?|data|information|details?|histories)|charts?|medical (?:histories|history|records?|data|details?)|health (?:records?|data|details?|information)|intake (?:data|forms?|details?|information)|HIPAA)\b/i;
-const RESULTS = /\b(?:\d[\d,.]*[\s-]*(?:x\b|more\b|fewer\b|less\b|times\b|hours?\b|minutes?\b|leads?\b|reviews?\b|clients?\b|customers?\b|bookings?\b|no.shows?\b)|(?:save[sd]?|increase[sd]?|reduce[sd]?|boost[sd]?|results?)\s+(?:\w+\s+){0,2}\d)/i;
+const PATIENT = /\b(?:patients?(?:['’]s?)?[\s-]+(?:records?|charts?|files?|data|information|details?|histor(?:y|ies)|notes?)|charts?|(?:medical|health|clinical|dental) (?:histor(?:y|ies)|records?|data|details?|information|notes?|conditions?|concerns?)|intake (?:data|forms?|details?|information)|symptoms?|diagnos(?:is|es)|medications?|prescriptions?|allerg(?:y|ies)|(?:lab|test|imaging) results?|treatment plans?|chief complaints?|x[- ]?rays?|HIPAA)\b/i;
+const RESULTS = /\b(?:\d[\d,.]*[\s-]*(?:(?:new|extra|additional|confirmed|qualified|weekly|monthly|daily|repeat|first[ -]time|completed|paid|online|(?:brand|net)[ -]new)[\s-]+)*(?:x|more|fewer|less|times|hours?|minutes?|leads?|reviews?|clients?|customers?|bookings?|no.shows?)\b|(?:save[sd]?|increase[sd]?|reduce[sd]?|boost[sd]?|results?)\s+(?:\w+\s+){0,2}\d)/i;
 const LINK = /(?:https?:|ftp:|www\.|[\w.+-]+@[\w.-]+|\b[a-z0-9-]+\.(?:[a-z]{2,24})(?:\/\S*|\b))/i;
 const MARKUP = /(?:<[^>]*>|&(?:#\d+|#x[\da-f]+|[a-z]+);)/i;
 const stripMarkdown = (s) => cleanSpace(s.replace(/^\s*(?:#{1,6}\s+|[-+*]\s+|\d+[.)]\s+)/gm, "").replace(/[*_`~]/g, ""));

@@ -61,6 +61,25 @@ test("ideas validator rejects the wrong count, fields, length, repeated titles a
   }
 });
 
+test("ideas validator rejects moving symptoms and other health details for a dentist", () => {
+  const dentist = { category: "dentist" };
+  for (const what of [
+    "You can copy each patient's symptoms into a spreadsheet after they book.",
+    "You can email diagnoses to your front desk after each visit.",
+    "You can copy each patient’s medications into the scheduling tool.",
+    "You can forward clinical notes to your team after each appointment.",
+  ]) assert.equal(ideasOk(body(what), dentist), null, what);
+  assert.ok(ideasOk(body("You can send patients a reminder when they book their next appointment."), dentist));
+});
+
+test("ideas validator rejects numeric result claims with qualifiers", () => {
+  for (const result of ["30 new bookings", "30 more bookings", "30 extra bookings", "30 additional confirmed bookings"]) {
+    const what = `You can get ${result} each month with automatic reminders.`;
+    assert.equal(ideasOk(body(what), ctx), null, what);
+  }
+  assert.ok(ideasOk(body("You can send a prep reminder 2 days before bookings for color."), ctx));
+});
+
 test("idea drafts group packages, include the last open Saturday and omit the promise", () => {
   const text = composeDraft({ first: "Ana", name: "Salon Allure", intent: "yes", busywork: true, ideas: good.ideas, saturdays: [" Dec 12 ", "Dec 19"] });
   assert.match(text, /^Hi Ana,\n\nThanks for the yes! Here are three ideas for Salon Allure:/);
@@ -116,6 +135,48 @@ test("ideas context excludes the signature and footer, and respects robots.txt",
   assert.deepEqual(urls, Array(3).fill("https://salon.example.test/robots.txt"));
 });
 
+test("ideas context checks robots.txt on the exact homepage and redirect origins", async () => {
+  const http = "http://www.salon.example.test";
+  const www = "https://www.salon.example.test";
+  const apex = "https://salon.example.test";
+  const allowed = new Response(null, { status: 404 });
+  const blocked = () => new Response("User-agent: *\nDisallow: /");
+  const redirect = (origin) => new Response(null, { status: 302, headers: { Location: `${origin}/welcome` } });
+  const cases = [
+    [www, [[`${www}/robots.txt`, blocked()]], ""],
+    [
+      apex, [
+        [`${apex}/robots.txt`, allowed], [`${apex}/`, redirect(www)],
+        [`${www}/robots.txt`, blocked()],
+      ], "",
+    ],
+    [
+      http, [
+        [`${http}/robots.txt`, allowed], [`${http}/`, redirect(www)],
+        [`${www}/robots.txt`, blocked()],
+      ], "",
+    ],
+    [
+      apex, [
+        [`${apex}/robots.txt`, allowed], [`${apex}/`, redirect(www)],
+        [`${www}/robots.txt`, allowed],
+        [`${www}/welcome`, new Response("<p>Color and keratin</p>", { headers: { "Content-Type": "text/html" } })],
+      ], "Color and keratin",
+    ],
+  ];
+  for (const [website, steps, homepage] of cases) {
+    const urls = [];
+    const fetchImpl = async (url) => {
+      urls.push(url);
+      return steps.find(([expected]) => expected === url)?.[1]
+        ?? new Response("Unexpected page", { headers: { "Content-Type": "text/html" } });
+    };
+    const context = await buildIdeasContext({ ...ctx, website }, { fetchImpl });
+    assert.deepEqual(urls, steps.map(([url]) => url));
+    assert.equal(context.homepage, homepage);
+  }
+});
+
 test("ideas context reads only visible, bounded homepage text and detects booking embeds", async () => {
   const fetchImpl = async (url, init) => {
     assert.match(init.headers["User-Agent"], /MobiusProspector/);
@@ -130,8 +191,33 @@ test("ideas context reads only visible, bounded homepage text and detects bookin
   assert.match(context.homepage, /^Color & keratin/);
   assert.doesNotMatch(context.homepage, /script text|style text|comment text/);
   assert.equal(context.homepage.length, 3000);
-  assert.deepEqual(context.tools, ["GlossGenius", "Calendly"]);
+  assert.deepEqual(context.tools, ["GlossGenius"]);
   assert.equal(context.hasBookingTool, true);
+});
+
+test("ideas context excludes hidden content and only matches tool names in visible text", async () => {
+  const site = { ...ctx, website: "https://salon.example.test" };
+  const hidden = '<section hidden="until-found"><section>Booksy</section><p>Fresha</p></section>'
+    + '<div hidden>Mailchimp</div>'
+    + '<div aria-hidden="true">Calendly</div><p style="display: none !important">Jobber</p>'
+    + '<div style="visibility: hidden">Jane App</div><script>/* Vagaro and Square Appointments */</script>'
+    + '<p data-tool="Acuity">Color and keratin</p>';
+  const contextFor = (html) => buildIdeasContext(site, {
+    fetchImpl: async (url) => url.endsWith("/robots.txt")
+      ? new Response(null, { status: 404 }) : new Response(html, { headers: { "Content-Type": "text/html" } }),
+  });
+  const context = await contextFor(hidden);
+  assert.equal(context.homepage, "Color and keratin");
+  assert.deepEqual(context.tools, []);
+  assert.equal(context.hasBookingTool, false);
+
+  const withTools = await contextFor(hidden + '<p>Book with Setmore</p><script src="https://glossgenius.com/embed"></script>');
+  assert.deepEqual(withTools.tools, ["GlossGenius", "Setmore"]);
+  assert.equal(withTools.hasBookingTool, true);
+
+  const square = await contextFor(hidden + '<iframe src="https://square.site/book/salon">Resy</iframe>');
+  assert.deepEqual(square.tools, ["Square"]);
+  assert.equal(square.hasBookingTool, true);
 });
 
 // An in-memory SQL fake exercises binding and transactions without a D1 connection.

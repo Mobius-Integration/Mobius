@@ -20,9 +20,10 @@ export function robotsDisallowsAll(text) {
   return false;
 }
 
-export async function robotsBlocked(domain, fetchImpl = fetch) {
+export async function robotsBlocked(domainOrUrl, fetchImpl = fetch) {
+  const origin = domainOrUrl instanceof URL ? domainOrUrl.origin : `https://${domainOrUrl}`;
   try {
-    const res = await fetchImpl(`https://${domain}/robots.txt`, {
+    const res = await fetchImpl(`${origin}/robots.txt`, {
       headers: { "User-Agent": PROSPECTOR_UA, Accept: "text/plain" },
       signal: AbortSignal.timeout(3000),
     });
