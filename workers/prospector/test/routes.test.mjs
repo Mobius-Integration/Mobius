@@ -86,7 +86,7 @@ function fixture(t) {
 }
 
 test("0018 only adds contact route columns, tables, and indexes", () => {
-  const sql = readFileSync(new URL("../migrations/0018_contact_routes.sql", import.meta.url), "utf8");
+  const sql = readFileSync(new URL("../migrations/0019_contact_routes.sql", import.meta.url), "utf8");
   const statements = sql.replace(/--[^\n]*/g, "").split(";").map((statement) => statement.trim()).filter(Boolean);
   assert.deepEqual(statements.map((statement) => statement.match(/^(?:ALTER TABLE \w+ ADD COLUMN \w+|CREATE (?:TABLE|INDEX) \w+)/)?.[0]), [
     "ALTER TABLE prospects ADD COLUMN c_route", "ALTER TABLE prospects ADD COLUMN c_email_source",
