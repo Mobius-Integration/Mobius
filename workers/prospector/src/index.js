@@ -14,7 +14,7 @@
 //   email  ops@                   the hidden copy of an email the founder sent (marks it sent), or reply
 //                                 commands: SENT / SKIP / STOP / MORE / STATUS / BOARD (src/commands.js)
 
-import { checkSite, readCapped } from "../../shared/site-check.js";
+import { checkSite } from "../../shared/site-check.js";
 import { planHarvest, runHarvestTile, logRun } from "./overpass.js";
 import { scoreProspect } from "./score.js";
 import { buildDigest, recordDigest, countReady, esc } from "./digest.js";
@@ -27,6 +27,9 @@ import { handleOps } from "./board.js";
 import { markProspect, matchSentCopy } from "./marks.js";
 import { boardUrl } from "./tokens.js";
 import { PROSPECTOR_UA } from "./contacts.js";
+import { robotsBlocked } from "./robots.js";
+
+export { robotsDisallowsAll } from "./robots.js";
 import { sendToFounder } from "./mail.js";
 import { handleDiscord } from "./discord.js";
 
@@ -38,7 +41,6 @@ const CRON_DIGEST = "0 13 * * MON-FRI";
 const CRON_STUDIO = "* * * * *";
 
 const HOME_PAGE_MAX_BYTES = 150 * 1024;
-const ROBOTS_MAX_BYTES = 32 * 1024;
 
 export default {
   async scheduled(controller, env, ctx) {
@@ -187,41 +189,6 @@ export function founderAddresses(env) {
 
 // ---------------------------------------------------------------------------
 // Check batch
-
-// True when the "User-agent: *" group (or ours) contains exactly "Disallow: /".
-export function robotsDisallowsAll(text) {
-  let agents = [];
-  let inAgents = false;
-  for (const raw of text.split(/\r?\n/)) {
-    const m = /^\s*([A-Za-z-]+)\s*:\s*(.*?)\s*$/.exec(raw.replace(/#.*$/, ""));
-    if (!m) continue;
-    const field = m[1].toLowerCase();
-    if (field === "user-agent") {
-      if (!inAgents) { agents = []; inAgents = true; }
-      agents.push(m[2].toLowerCase());
-    } else {
-      inAgents = false;
-      if (field === "disallow" && m[2] === "/" && agents.some((a) => a === "*" || a.includes("mobiusprospector"))) return true;
-    }
-  }
-  return false;
-}
-
-async function robotsBlocked(domain) {
-  try {
-    const res = await fetch(`https://${domain}/robots.txt`, {
-      headers: { "User-Agent": PROSPECTOR_UA, Accept: "text/plain" },
-      signal: AbortSignal.timeout(3000),
-    });
-    if (res.status !== 200) {
-      try { await res.body.cancel(); } catch {}
-      return false;
-    }
-    return robotsDisallowsAll(await readCapped(res, ROBOTS_MAX_BYTES));
-  } catch {
-    return false; // no robots.txt we can read: nothing to respect
-  }
-}
 
 async function checkOne(p) {
   if (await robotsBlocked(p.domain)) return { p, robots: true };

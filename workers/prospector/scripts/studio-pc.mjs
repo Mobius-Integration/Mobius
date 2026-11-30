@@ -26,29 +26,47 @@ export function toStudioResult(raw) {
   const { brief_updates_json, ...rest } = raw || {};
   return { ...rest, brief_updates: updates };
 }
-function runCodex(prompt, turn, dir, spawn = nodeSpawn) {
+const PROFILES = new Set(["mobius-write", "mobius-bulk"]);
+const EFFORTS = new Set(["low", "medium", "high"]);
+
+function runCodex(prompt, turn, custom, dir, spawn) {
   const schemaFile=join(dir,"schema.json"), outFile=join(dir,"out.json");
+  const effort = custom && EFFORTS.has(turn.effort) ? turn.effort : turn.deep ? "high" : "medium";
+  const timeout = custom && Number.isInteger(turn.timeoutMs) && turn.timeoutMs > 0 && turn.timeoutMs <= 300000 ? turn.timeoutMs : 150000;
+  const profile = custom && PROFILES.has(turn.profile) ? ["--profile", turn.profile] : [];
   return new Promise((resolve,reject)=>{
-    const child=spawn("codex",["exec","--skip-git-repo-check","-s","read-only","-C",dir,"--output-schema",schemaFile,"-o",outFile,"-c",`model_reasoning_effort=${turn.deep?"high":"medium"}`,"-"],{stdio:["pipe","ignore","pipe"],
+    const child=spawn("codex",["exec",...profile,"--skip-git-repo-check","-s","read-only","-C",dir,"--output-schema",schemaFile,"-o",outFile,"-c",`model_reasoning_effort=${effort}`,"-"],{stdio:["pipe","ignore","pipe"],
       // On Windows, npm installs codex as a .cmd/.ps1 wrapper, which Node can only start through the shell.
       // The arguments are fixed flags and temp-folder paths (no spaces or shell characters).
       shell:process.platform==="win32"});
     let stderr="", settled=false;
     const finish=(err)=>{if(settled)return;settled=true;clearTimeout(timer);err?reject(err):resolve();};
     child.stderr?.on("data",x=>{stderr+=x.toString();}); child.on("error",e=>finish(e)); child.on("close",code=>finish(code===0?null:new Error(/limit|rate/i.test(stderr)?"Codex usage limit":"Codex failed")));
-    const timer=setTimeout(()=>{child.kill("SIGKILL");finish(new Error("Codex timed out"));},150000);
+    const timer=setTimeout(()=>{child.kill("SIGKILL");finish(new Error("Codex timed out"));},timeout);
     child.stdin.end(prompt);
   });
 }
-export async function handleTurn(turn,{spawn=nodeSpawn,fetchImpl=fetch,baseUrl}) {
-  const start=Date.now();
+const isCustom = (turn) => typeof turn.prompt === "string" && turn.schema && typeof turn.schema === "object";
+
+export async function runCodexTurn(turn, spawn = nodeSpawn) {
+  const custom = isCustom(turn);
   let dir;
   try {
     dir=await mkdtemp(join(tmpdir(),"studio-codex-"));
-    const custom=typeof turn.prompt==="string"&&turn.schema&&typeof turn.schema==="object";
     await writeFile(join(dir,"schema.json"),JSON.stringify(custom?turn.schema:schema));
-    await runCodex(custom?turn.prompt:buildPrompt(turn),turn,dir,spawn);
-    const parsed=JSON.parse(await readFile(join(dir,"out.json"),"utf8"));
+    await runCodex(custom?turn.prompt:buildPrompt(turn),turn,custom,dir,spawn);
+    const raw = await readFile(join(dir,"out.json"),"utf8");
+    try { return JSON.parse(raw); } catch { throw new Error("Codex returned invalid JSON"); }
+  } finally {
+    if (dir) await rm(dir,{recursive:true,force:true}).catch(()=>{});
+  }
+}
+
+export async function handleTurn(turn,{spawn=nodeSpawn,fetchImpl=fetch,baseUrl}) {
+  const start=Date.now();
+  try {
+    const custom = isCustom(turn);
+    const parsed = await runCodexTurn(turn, spawn);
     const result=custom?parsed:toStudioResult(parsed);
     if(custom){
       const response=await fetchImpl(`${baseUrl}/studio/done`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:turn.id,result})});
@@ -63,8 +81,6 @@ export async function handleTurn(turn,{spawn=nodeSpawn,fetchImpl=fetch,baseUrl})
     const reason=String(e?.message||"Codex failed").slice(0,160);
     try { await fetchImpl(`${baseUrl}/studio/fail`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:turn.id,reason})}); } catch {}
     return {ok:false,id:turn.id,ms:Date.now()-start,reason,backoff:e instanceof TypeError};
-  } finally {
-    if (dir) await rm(dir,{recursive:true,force:true}).catch(()=>{});
   }
 }
 async function poll(baseUrl, opts={}) {

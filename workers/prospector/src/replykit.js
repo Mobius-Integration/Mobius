@@ -7,17 +7,16 @@
 //                     PDF attached. Then it emails the founder.
 //
 // Nothing is sent from here. The draft waits in the founder's Gmail until he reads it and taps Send.
-// The draft's words are fixed templates. The only words an AI writes are the one-to-three sentence
-// answer to a question, built from the site's own package list and checked before use (answerOk);
-// anything that fails the check falls back to an offer to talk.
+// Fixed templates wrap the checked answers to questions and the priced ideas for busywork replies.
 
 import { callAgent } from "./agent.js";
 import { sqlTime, isBusywork } from "./outbox-rules.js";
 import { esc, TEXT_SIGNATURE, typeLabel, button } from "./digest.js";
 import { runDraft } from "../../shared/ai.js";
 import { partnerGroup } from "./partners.js";
-import { createWriteup, recentWriteup, toBase64, displayName, FAMILY_LABELS } from "./writeup.js";
+import { displayName } from "./names.js";
 import { boardPath, boardUrl } from "./tokens.js";
+import { BAD_WORDS, IDEAS_PACKAGES, IDEAS_SCHEMA, IDEAS_WAIT_MINUTES, buildIdeasContext, ideasInput, ideasOk, ideasPrompt } from "./ideas.js";
 import PACKAGES from "../../../src/_data/packages.js";
 
 const ORIGIN = (env) => String((env && env.BOARD_ORIGIN) || "https://mobiusintegration.com").replace(/\/+$/, "");
@@ -54,7 +53,7 @@ export function firstName(fromName) {
 }
 
 // ---------------------------------------------------------------------------
-// Answering a question (the only AI-written words in a draft)
+// Answering a question
 
 const PRICES = new Set((JSON.stringify(PACKAGES).match(/\$[\d,]+/g) || []).concat(["$297", "$497"]));
 
@@ -73,7 +72,6 @@ export function factsText() {
 }
 
 const FALLBACK_ANSWER = "Good question. I'd rather give you a proper answer than guess, so would a quick 10-minute call this week work? I can also reply in more detail by email if that's easier.";
-const BAD_WORDS = /\b(lawsuits?|sue[sd]?|suing|violations?|violat\w+|complian\w*|legal(ly)?|ada|guarantee\w*|liab\w+|attorneys?|courts?|penalt\w+|fines?|demand letters?)\b/i;
 
 // The AI's answer, cleaned, or null when it breaks a rule (made-up prices, links, legal talk...).
 export function answerOk(text) {
@@ -119,19 +117,56 @@ const PARTNER_TERMS = {
   lawyer: "Here's how it works: a business you send gets its first month free (or our $497 Fix Plan at no charge). There are no referral fees either way, and I'm glad to send my own clients your way when they need a lawyer.",
   other: "Here's how it works: once a business you introduce signs up for a monthly plan and has paid its second month, I send you a flat $297 thank-you.",
 };
+const IDEAS_INTENTS = new Set(["yes", "other", "call", "question"]);
+const BUSYWORK_CALL = "Thanks, happy to talk. What day and time work for you this week? Ten minutes is plenty to start.";
+
+function ideasPrices(ideas) {
+  const groups = new Map();
+  ideas.forEach(({ package_id }, i) => {
+    if (!groups.has(package_id)) groups.set(package_id, []);
+    groups.get(package_id).push(i + 1);
+  });
+  return [...groups].map(([id, numbers]) => {
+    const p = IDEAS_PACKAGES.get(id);
+    let price = p.price.replace(/^From /, "from ");
+    if (id === "sprint") price += " " + p.priceNote + ", " + p.timeline.toLowerCase().replace(/\.$/, "");
+    if (p.priceNote === "per month") price += " a month, month to month";
+    if (id === "custom") price = "a " + p.priceNote.replace("price", "quote");
+    return "- " + p.name + ": " + price + " (idea " + numbers.join(" and ") + ")";
+  }).join("\n");
+}
 
 // The reply draft's text. findings: the write-up's findings (only when the PDF is attached).
 // clean: a fresh look found nothing to fix. writeupLater: the PDF couldn't be made in time.
-export function composeDraft({ first, intent, partner = false, group = null, findings = [], attached = false, answer = null, clean = false, busywork = false }) {
+export function composeDraft({ first, intent, partner = false, group = null, findings = [], attached = false, answer = null, clean = false, busywork = false, name, ideas, hasBookingTool = false, saturdays = [] }) {
   const parts = [`Hi ${first || "there"},`];
   if (busywork && !partner) {
+    if (ideas && IDEAS_INTENTS.has(intent)) {
+      if (intent === "question") parts.push("Thanks for writing back. " + (answer || FALLBACK_ANSWER));
+      parts.push(
+        "Thanks for the yes! Here are three ideas for " + (displayName(name) || "your business") + ":",
+        ideas.map(({ title, what }, i) => (i + 1) + ". " + title + ": " + what).join("\n"),
+        "Plot twist: a little automation of mine put this list together when your reply came in, and I read every line before sending it. That's the kind of thing I'd set up for you.",
+        "What it costs:\n" + ideasPrices(ideas),
+        "Every project gets a fixed price in writing before any work starts, and third-party software fees are billed at cost. I'm also taking on three founding clients at a reduced rate, and there's still room.",
+      );
+      if (intent === "call") parts.push(BUSYWORK_CALL);
+      if (intent === "yes" || intent === "other") {
+        parts.push("Which one would save you the most time? Reply with the number and I'll show you what setting it up looks like."
+          + (hasBookingTool ? "" : " And which booking or scheduling tool do you use, if any?"));
+      }
+      const days = (Array.isArray(saturdays) ? saturdays : []).map((d) => String(d).trim()).filter(Boolean).slice(0, 2);
+      if (days.length) parts.push("I have Saturday " + days.at(-1) + " open for one build, if one of these clicks.");
+      parts.push(TEXT_SIGNATURE);
+      return parts.join("\n\n");
+    }
     // The quick-win email offered "three ideas, with prices": never a website write-up.
-    const ideas = "I'll send over the three ideas with prices within one business day.";
+    const promise = "I'll send over the three ideas with prices within one business day.";
     if (intent === "no") parts.push("Thanks for letting me know, and no worries. I won't follow up.", "If you ever want a hand with the busywork side of things, I'm a reply away.");
     else if (intent === "later") parts.push("No problem at all, thanks for letting me know.", "If anything changes, I'm a reply away.");
-    else if (intent === "call") parts.push("Thanks, happy to talk. What day and time work for you this week? Ten minutes is plenty to start.", `If it helps, ${ideas.charAt(0).toLowerCase()}${ideas.slice(1)}`);
-    else if (intent === "question") parts.push(`Thanks for writing back. ${answer || FALLBACK_ANSWER}`, `Either way, ${ideas.charAt(0).toLowerCase()}${ideas.slice(1)}`);
-    else parts.push(`Thanks for the reply. ${ideas}`, "What booking or scheduling tool do you use, if any? That helps me make them fit.");
+    else if (intent === "call") parts.push(BUSYWORK_CALL, `If it helps, ${promise.charAt(0).toLowerCase()}${promise.slice(1)}`);
+    else if (intent === "question") parts.push(`Thanks for writing back. ${answer || FALLBACK_ANSWER}`, `Either way, ${promise.charAt(0).toLowerCase()}${promise.slice(1)}`);
+    else parts.push(`Thanks for the reply. ${promise}`, "What booking or scheduling tool do you use, if any? That helps me make them fit.");
     parts.push(TEXT_SIGNATURE);
     return parts.join("\n\n");
   }
@@ -195,9 +230,44 @@ export async function recordReply(env, p, e) {
   return { queued: queued && !!(ins.meta && ins.meta.changes) };
 }
 
-const REPLY_SQL = `SELECT r.*, p.name, p.domain, p.website, p.category, p.kind, p.track,
+const REPLY_SQL = `SELECT r.*, p.name, p.domain, p.website, p.category, p.kind, p.track, p.city,
   (SELECT o.draft_subject FROM outreach o WHERE o.id = r.outreach_id) AS o_subject
   FROM replies r JOIN prospects p ON p.id = r.prospect_id`;
+
+async function contextForReply(env, r, deps) {
+  const [outreach, check] = await Promise.all([
+    env.DB.prepare("SELECT draft_body FROM outreach WHERE id = ?").bind(r.outreach_id).first(),
+    env.DB.prepare("SELECT booking FROM checks WHERE prospect_id = ? ORDER BY id DESC LIMIT 1").bind(r.prospect_id).first(),
+  ]);
+  return buildIdeasContext({ ...r, first_email: outreach?.draft_body, reply: r.text, booking: check?.booking }, deps);
+}
+
+async function queueIdeas(env, r, input, deps) {
+  const prompt = ideasPrompt(await contextForReply(env, r, deps));
+  const db = env.DB;
+  // The insert and note are atomic. A concurrent tick can neither queue a duplicate nor change a claimed reply.
+  await db.batch([
+    db.prepare(`INSERT INTO studio_turns (kind, input, prompt, schema_json)
+      SELECT 'ideas', ?, ?, ? FROM replies WHERE id = ? AND state = 'new'
+      AND NOT EXISTS (SELECT 1 FROM studio_turns WHERE kind = 'ideas' AND input = ?)`)
+      .bind(input, prompt, JSON.stringify(IDEAS_SCHEMA), r.id, input),
+    db.prepare(`UPDATE replies SET note = 'ideas: waiting for Codex', updated_at = datetime('now')
+      WHERE id = ? AND state = 'new' AND EXISTS (SELECT 1 FROM studio_turns WHERE kind = 'ideas' AND input = ?)`)
+      .bind(r.id, input),
+  ]);
+}
+
+async function draftIdeas(env, r, job, deps) {
+  const { ctx, messages } = ideasInput(job?.prompt) || ideasInput(ideasPrompt(await contextForReply(env, r, deps)));
+  if (job) {
+    // A pending turn may have finished between reading the job and claiming the reply.
+    const saved = await env.DB.prepare("SELECT value FROM meta WHERE key = ?").bind("ideas:" + r.id).first();
+    const ideas = ideasOk(saved?.value, ctx);
+    if (ideas) return { ideas, source: "Codex", hasBookingTool: ctx.hasBookingTool };
+  }
+  const result = await runDraft(env, messages, { maxTokens: 900, accept: (raw) => ideasOk(raw, ctx) });
+  return { ideas: result?.accepted || null, source: "Workers AI", hasBookingTool: ctx.hasBookingTool };
+}
 
 // Every 15 minutes (after the poll). Drafts answers for at most `limit` new replies. deps lets tests swap
 // in a fake agent, write-up maker and AI.
@@ -210,45 +280,79 @@ export async function processReplies(env, st, now = new Date(), deps = {}, limit
     await db.prepare("UPDATE replies SET state = 'failed', note = 'stopped partway', updated_at = datetime('now') WHERE id = ?").bind(r.id).run();
     await notifyPlain(env, r, "I started a draft answer but didn't finish it.");
   }
-  const { results } = await db.prepare(`${REPLY_SQL} WHERE r.state = 'new' ORDER BY r.id LIMIT ?`).bind(limit).all();
+  const cutoff = sqlTime(new Date(now.getTime() - IDEAS_WAIT_MINUTES * 60000));
+  let after = 0, attempted = 0;
   let drafted = 0;
-  for (const r of results || []) {
-    const claim = await db.prepare("UPDATE replies SET state = 'drafting', attempts = attempts + 1, updated_at = datetime('now') WHERE id = ? AND state = 'new'").bind(r.id).run();
-    if (!claim.meta || !claim.meta.changes) continue;
-    try {
-      await draftOne(env, cfg, r, deps);
-      drafted++;
-    } catch (e) {
-      const why = String((e && e.message) || e).slice(0, 200);
-      console.error("replykit: draft failed:", why);
-      await db.prepare("UPDATE replies SET state = 'failed', note = ?, updated_at = datetime('now') WHERE id = ?").bind(why, r.id).run();
-      await notifyPlain(env, r, `I couldn't prepare a draft answer this time (${why}).`);
+  while (attempted < limit) {
+    const { results } = await db.prepare(`${REPLY_SQL} WHERE r.state = 'new' AND r.id > ? ORDER BY r.id LIMIT ?`)
+      .bind(after, limit - attempted).all();
+    if (!results?.length) break;
+    for (const r of results) {
+      after = r.id;
+      const partner = r.track === "partner";
+      const busywork = !partner && isBusywork(r.o_subject);
+      const intent = replyIntent(r.text);
+      const wantsIdeas = busywork && IDEAS_INTENTS.has(intent);
+      let job = null;
+      if (wantsIdeas) {
+        const input = "reply:" + r.id;
+        job = await db.prepare("SELECT state, created_at, prompt FROM studio_turns WHERE kind = 'ideas' AND input = ? ORDER BY id DESC LIMIT 1").bind(input).first();
+        if (!job) {
+          const { pcAlive } = await import("./studio-turns.js");
+          if (await pcAlive(env)) {
+            await queueIdeas(env, r, input, deps);
+            continue;
+          }
+        }
+        if (job && (job.state === "pending" || job.state === "claimed") && job.created_at > cutoff) continue;
+      }
+      const claim = await db.prepare("UPDATE replies SET state = 'drafting', attempts = attempts + 1, updated_at = datetime('now') WHERE id = ? AND state = 'new'").bind(r.id).run();
+      if (!claim.meta?.changes) continue;
+      attempted++;
+      try {
+        const prepared = wantsIdeas ? await draftIdeas(env, r, job, deps) : {};
+        await draftOne(env, cfg, r, deps, { intent, partner, busywork, ...prepared });
+        drafted++;
+      } catch (e) {
+        const why = String((e && e.message) || e).slice(0, 200);
+        console.error("replykit: draft failed:", why);
+        await db.prepare("UPDATE replies SET state = 'failed', note = ?, updated_at = datetime('now') WHERE id = ?").bind(why, r.id).run();
+        await notifyPlain(env, r, `I couldn't prepare a draft answer this time (${why}).`);
+      }
     }
   }
   return drafted;
 }
 
-async function draftOne(env, cfg, r, deps) {
+async function draftOne(env, cfg, r, deps, { intent, partner, busywork, ideas, source, hasBookingTool }) {
   const db = env.DB;
-  const partner = r.track === "partner";
-  const busywork = !partner && isBusywork(r.o_subject);
-  const intent = replyIntent(r.text);
   const answer = intent === "question" ? await (deps.answer || answerQuestion)(env, r, partner).catch(() => null) : null;
   // The write-up goes to a client who didn't say no (a recent one is reused).
-  let w = null;
+  let w = null, attachment;
   if (!partner && !busywork && intent !== "no") {
+    const { createWriteup, recentWriteup, toBase64 } = await import("./writeup.js");
     w = (await recentWriteup(env, r.prospect_id).catch(() => null)) || (await (deps.createWriteup || createWriteup)(env, r.prospect_id, { via: "reply" }));
+    if (w && w.ok && w.findings && w.findings.length && w.pdf) attachment = { name: w.filename, b64: toBase64(w.pdf) };
   }
-  const attached = !!(w && w.ok && w.findings && w.findings.length && w.pdf);
+  const attached = !!attachment;
   const clean = !!(w && w.ok && w.findings && !w.findings.length);
-  const body = composeDraft({ first: firstName(r.from_name), intent, partner, group: partner ? partnerGroup(r) : null, findings: attached ? w.findings : [], attached, answer, clean, busywork });
+  let saturdays = [];
+  if (ideas) {
+    try { saturdays = JSON.parse((await db.prepare("SELECT value FROM meta WHERE key = 'open_saturdays'").first() || {}).value || "[]"); } catch {}
+  }
+  const body = composeDraft({ first: firstName(r.from_name), intent, partner, group: partner ? partnerGroup(r) : null, findings: attached ? w.findings : [], attached, answer, clean, busywork, name: r.name, ideas, hasBookingTool, saturdays });
   const payload = { threadId: r.thread_id, to: r.from_addr, body };
-  if (attached) payload.attachment = { name: w.filename, b64: toBase64(w.pdf) };
+  if (attached) payload.attachment = attachment;
   const res = await (deps.callAgent || callAgent)(cfg, "draft", payload, { timeoutMs: 120000 });
   if (!res || !res.ok) throw new Error((res && res.error) || "the agent didn't make the draft");
-  await db.prepare("UPDATE replies SET state = 'drafted', intent = ?, writeup_id = ?, draft_id = ?, draft_to = ?, note = ?, updated_at = datetime('now') WHERE id = ?")
-    .bind(intent, w && w.ok ? w.id : null, res.draft_id || null, res.to ? String(res.to).slice(0, 254) : null, res.existing ? "a draft was already waiting in that thread" : null, r.id).run();
-  await notifyDrafted(env, r, { intent, w, attached, clean, answer, res, body, busywork });
+  const drafted = db.prepare("UPDATE replies SET state = 'drafted', intent = ?, writeup_id = ?, draft_id = ?, draft_to = ?, note = ?, updated_at = datetime('now') WHERE id = ?")
+    .bind(intent, w && w.ok ? w.id : null, res.draft_id || null, res.to ? String(res.to).slice(0, 254) : null, res.existing ? "a draft was already waiting in that thread" : null, r.id);
+  if (busywork && IDEAS_INTENTS.has(intent)) {
+    await db.batch([drafted, db.prepare("DELETE FROM meta WHERE key = ?").bind("ideas:" + r.id)]);
+  } else {
+    await drafted.run();
+  }
+  await notifyDrafted(env, r, { intent, w, attached, clean, answer, res, body, busywork, ideas, source });
 }
 
 // ---------------------------------------------------------------------------
@@ -283,12 +387,15 @@ async function sendNote(env, subject, lines, buttons) {
   }
 }
 
-async function notifyDrafted(env, r, { intent, w, attached, clean, answer, res, body, busywork = false }) {
+async function notifyDrafted(env, r, { intent, w, attached, clean, answer, res, body, busywork = false, ideas, source }) {
   const name = displayName(r.name);
   const draftLines = String(body || "").split(/\r?\n/).map(x => x.trim()).filter(Boolean).slice(0, 3).join(" ").slice(0, 300);
   const lines = [`${name} replied:`, snippetOf(r) || "(no reply text)"];
-  if (busywork && (intent === "yes" || intent === "other" || intent === "question" || intent === "call")) lines.push("They got the quick-win email, so the draft promises their three ideas with prices within one business day (no website write-up). Ask Claude to draft the three ideas for you to check.");
-  else if (INTENT_LINES[intent]) lines.push(INTENT_LINES[intent]);
+  if (busywork && IDEAS_INTENTS.has(intent)) {
+    if (!res.existing) lines.push(ideas
+      ? `The draft has their three ideas with prices (written by ${source}). Check the fit and the prices, then tap Send.`
+      : "They got the quick-win email, so the draft promises their three ideas with prices within one business day (no website write-up). The automatic ideas failed this time.");
+  } else if (INTENT_LINES[intent]) lines.push(INTENT_LINES[intent]);
   if (draftLines) lines.push(`Draft answer: ${draftLines}`);
   lines.push(res.existing
     ? "A draft was already waiting in that Gmail thread, so I left it as it was."
@@ -296,7 +403,10 @@ async function notifyDrafted(env, r, { intent, w, attached, clean, answer, res, 
   if (answer) lines.push("The draft answers their question from our pricing and partner pages. Check that it reads right.");
   if (clean) lines.push("A fresh look found nothing to fix (the findings from my first email are gone), so the draft says so instead of attaching a write-up.");
   if (w && !w.ok) lines.push(`I couldn't make the write-up (${w.error}). The draft says it's coming shortly: tap Make write-up on their card on the board, then attach the PDF to your reply.`);
-  if (w && w.ok && w.missingQuoted && w.missingQuoted.length) lines.push(`Heads up: my first email mentioned ${w.missingQuoted.map((f) => FAMILY_LABELS[f] || f).join(" and ")}, but it didn't show up on a fresh look, so the write-up leaves it out.`);
+  if (w && w.ok && w.missingQuoted && w.missingQuoted.length) {
+    const { FAMILY_LABELS } = await import("./writeup.js");
+    lines.push(`Heads up: my first email mentioned ${w.missingQuoted.map((f) => FAMILY_LABELS[f] || f).join(" and ")}, but it didn't show up on a fresh look, so the write-up leaves it out.`);
+  }
   if (res.to && r.from_addr && !String(res.to).toLowerCase().includes(String(r.from_addr).toLowerCase())) lines.push(`The draft is addressed to ${res.to} (the reply-to address on their email).`);
   // The draft is a reply inside the thread, so the thread link opens it (Gmail has no web link for an API draft id).
   const buttons = [[gmailThread(env, r.thread_id), "Open the conversation in Gmail", "primary"]];

@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { writeFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildPrompt, handleTurn, schema } from "../scripts/studio-pc.mjs";
+import { buildPrompt, handleTurn, runCodexTurn, schema } from "../scripts/studio-pc.mjs";
 
 test("Studio PC builds a complete prompt and matching JSON schema", () => {
   const prompt=buildPrompt({system:"rules",brief:{name:"Mobius"},history:[{author:"bot:studio",content:"Hello"}],input:"Palette?"});
@@ -28,6 +28,62 @@ test("Studio PC reports invalid output to fail", async () => {
   const spawn=(cmd,args)=>{const child=new EventEmitter();child.stderr=new EventEmitter();child.stdin={end(){writeFile(args[args.indexOf("-o")+1],"not json").then(()=>child.emit("close",0));}};child.kill=()=>{};return child;};
   const result=await handleTurn({id:15,deep:false,system:"",brief:{},history:[],input:"x"},{spawn,baseUrl:"https://board.test",fetchImpl:async(url,opts)=>{posted.push(url);return new Response("{}",{status:200});}});
   assert.equal(result.ok,false);assert.equal(posted[0],"https://board.test/studio/fail");
+});
+
+test("studio PC applies allowlisted custom profiles and reasoning effort", async () => {
+  const variants = [
+    [{ prompt: "Ideas", schema: {}, profile: "mobius-write", effort: "medium", deep: true }, "mobius-write", "medium"],
+    [{ prompt: "Ideas", schema: {}, profile: "mobius-bulk", effort: "low" }, "mobius-bulk", "low"],
+    [{ prompt: "Ideas", schema: {}, profile: "mobius-write & bad", effort: "HIGH", deep: true }, null, "high"],
+    [{ prompt: "Ideas", schema: {} }, null, "medium"],
+    [{ profile: "mobius-write", effort: "low", deep: true }, null, "high"],
+  ];
+  for (const [turn, profile, effort] of variants) {
+    const spawn = (cmd, args) => {
+      assert.equal(cmd, "codex");
+      assert.equal(args.includes("--profile"), Boolean(profile));
+      if (profile) assert.equal(args[args.indexOf("--profile") + 1], profile);
+      assert.equal(args[args.indexOf("-c") + 1], "model_reasoning_effort=" + effort);
+      assert.equal(args[args.indexOf("-s") + 1], "read-only");
+      const child = new EventEmitter();
+      child.stdin = { end(prompt) {
+        if (turn.prompt) assert.equal(prompt, turn.prompt);
+        writeFile(args[args.indexOf("-o") + 1], '{"ok":true}').then(() => child.emit("close", 0));
+      } };
+      child.kill = () => {};
+      return child;
+    };
+    assert.deepEqual(await runCodexTurn(turn, spawn), { ok: true });
+  }
+});
+
+test("studio PC accepts a custom timeout up to five minutes and keeps the 150-second default", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const variants = [
+    [{ prompt: "Ideas", schema: {}, timeoutMs: 300000 }, 300000],
+    [{ prompt: "Ideas", schema: {}, timeoutMs: 300001 }, 150000],
+    [{ prompt: "Ideas", schema: {}, timeoutMs: "300000" }, 150000],
+    [{ prompt: "Ideas", schema: {}, timeoutMs: 0 }, 150000],
+    [{ prompt: "Ideas", schema: {} }, 150000],
+    [{ timeoutMs: 300000 }, 150000],
+  ];
+  for (const [turn, timeout] of variants) {
+    let started, killed = false;
+    const ready = new Promise((resolve) => { started = resolve; });
+    const spawn = () => {
+      const child = new EventEmitter();
+      child.stdin = { end: started };
+      child.kill = () => { killed = true; };
+      return child;
+    };
+    const run = assert.rejects(runCodexTurn(turn, spawn), /Codex timed out/);
+    await ready;
+    t.mock.timers.tick(timeout - 1);
+    assert.equal(killed, false);
+    t.mock.timers.tick(1);
+    assert.equal(killed, true);
+    await run;
+  }
 });
 
 test("studio-pc saves a fresh board link the Worker hands back", async () => {

@@ -1,0 +1,26 @@
+[
+  {
+    "name": "Salon Allure",
+    "category": "salon",
+    "city": "",
+    "website": "",
+    "first_email": "Hi there,\n\nI saw you offer color and keratin treatments alongside haircuts. How often does your team answer questions about which appointment to book or how to prepare?\n\nA reply could explain the choices and link to booking, followed by a preparation note and an appointment reminder.\n\nI'm Mario, with Mobius Integration here in Tampa Bay. Setting that up is what we do, usually in a few days.\n\nI'm taking on three founding clients at a reduced rate while we get started, and there's still room.\n\nWant me to send over three ideas for Salon Allure, with prices? Just reply \"yes\". No charge.",
+    "reply": "Yes please!"
+  },
+  {
+    "name": "Abyasa Yoga",
+    "category": "gym",
+    "city": "",
+    "website": "",
+    "first_email": "Hi there,\n\nI saw that Abyasa offers a Tuesday yoga class. Do you find yourself answering the same questions about joining that class and what to bring?\n\nA reply could share the class time and first-visit details, with a reminder before class and a follow-up afterward for anyone who wants to return.\n\nI'm Mario, with Mobius Integration here in Tampa Bay. Setting that up is what we do, usually in a few days.\n\nI'm taking on three founding clients at a reduced rate while we get started, and there's still room.\n\nWant me to send over three ideas for Abyasa Yoga, with prices? Just reply \"yes\". No charge.",
+    "reply": "Yes please!"
+  },
+  {
+    "name": "Dance Elite",
+    "category": "dance",
+    "city": "",
+    "website": "",
+    "first_email": "Hi there,\n\nI saw that Dance Elite offers everything from ballet to hip hop. How often do parents need help finding the right class for their dancer?\n\nA reply could share class options and the registration details, then send a reminder before the first class and a follow-up afterward.\n\nI'm Mario, with Mobius Integration here in Tampa Bay. Setting that up is what we do, usually in a few days.\n\nI'm taking on three founding clients at a reduced rate while we get started, and there's still room.\n\nWant me to send over three ideas for Dance Elite, with prices? Just reply \"yes\". No charge.",
+    "reply": "Yes please!"
+  }
+]
