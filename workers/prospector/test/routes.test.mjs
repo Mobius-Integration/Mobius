@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.js";
 import { handleOps } from "../src/board.js";
 import { runDeepSearch } from "../src/deep-search.js";
-import { COMPLIANCE_PREFIX, footerText } from "../src/digest.js";
+import { COMPLIANCE_PREFIX, countReady, footerText } from "../src/digest.js";
 import { fillQueue, matchFormReply, metaSet, outboxTick, scheduleFollowups } from "../src/outbox.js";
 import { authorizeForm, claimForm, formActivityLine, reportForm } from "../src/forms.js";
 import { routeContacts, sendToDeepSearch } from "../src/routes.js";
@@ -85,6 +85,16 @@ function fixture(t) {
   return { env, sqlite, messages, prospect, outreach, form, connect, board, row };
 }
 
+test("0018 only adds contact route columns, tables, and indexes", () => {
+  const sql = readFileSync(new URL("../migrations/0018_contact_routes.sql", import.meta.url), "utf8");
+  const statements = sql.replace(/--[^\n]*/g, "").split(";").map((statement) => statement.trim()).filter(Boolean);
+  assert.deepEqual(statements.map((statement) => statement.match(/^(?:ALTER TABLE \w+ ADD COLUMN \w+|CREATE (?:TABLE|INDEX) \w+)/)?.[0]), [
+    "ALTER TABLE prospects ADD COLUMN c_route", "ALTER TABLE prospects ADD COLUMN c_email_source",
+    "CREATE TABLE form_jobs", "CREATE INDEX idx_form_jobs_state_run_at",
+    "CREATE TABLE deep_search", "CREATE INDEX idx_deep_search_state",
+  ]);
+});
+
 test("route selection preserves usable email and queues only plausible, unsuppressed contacts", async (t) => {
   const { env, sqlite, prospect, outreach, row } = fixture(t);
   const own = prospect("Own Email", { auto: 1, form: 1 });
@@ -124,11 +134,14 @@ test("route selection preserves usable email and queues only plausible, unsuppre
   assert.equal(row("SELECT why FROM deep_search WHERE prospect_id = ?", legacy).why, "captcha");
 });
 
-test("deep search finalizes three jobs per tick and fillQueue adopts a found draft", async (t) => {
-  const { env, prospect, outreach, row, connect } = fixture(t);
+test("deep search keeps prospect statuses, parks only the latest draft, and makes found drafts queueable", async (t) => {
+  const { env, prospect, outreach, row, connect, sqlite } = fixture(t);
   const found = prospect("Find Shop", { status: "digested", form: 1 });
   const oid = outreach(found);
-  const misses = ["First Miss", "Second Miss", "Third Miss"].map((name) => prospect(name));
+  const misses = ["First Miss", "Second Miss"].map((name) => prospect(name));
+  const digestedMiss = prospect("Third Miss", { status: "digested" });
+  const older = outreach(digestedMiss, { auto: "cancelled" });
+  const latest = outreach(digestedMiss);
   await routeContacts(env, { now: MONDAY });
   await sendToDeepSearch(env.DB, found, "fields");
 
@@ -144,13 +157,19 @@ test("deep search finalizes three jobs per tick and fillQueue adopts a found dra
   assert.equal(row("SELECT COUNT(*) AS n FROM deep_search WHERE tries = 1").n, 3);
   await mayFind();
   await mayFind();
-  for (const id of misses) {
+  assert.throws(() => sqlite.prepare("UPDATE prospects SET status = 'parked' WHERE id = ?").run(found), /CHECK constraint/);
+  for (const id of [...misses, digestedMiss]) {
     const result = row("SELECT state, tries, sources_tried FROM deep_search WHERE prospect_id = ?", id);
     assert.equal(result.state, "none");
     assert.equal(result.tries, 1);
     assert.ok(JSON.parse(result.sources_tried).some((url) => url.endsWith("/robots.txt")));
-    assert.deepEqual({ ...row("SELECT status, c_route FROM prospects WHERE id = ?", id) }, { status: "parked", c_route: "none" });
+    assert.deepEqual({ ...row("SELECT status, c_route FROM prospects WHERE id = ?", id) },
+      { status: id === digestedMiss ? "digested" : "checked", c_route: "none" });
   }
+  assert.equal(row("SELECT auto_state FROM outreach WHERE id = ?", latest).auto_state, "parked");
+  assert.equal(row("SELECT auto_state FROM outreach WHERE id = ?", older).auto_state, "cancelled");
+  await routeContacts(env, { now: MONDAY });
+  assert.equal(row("SELECT COUNT(*) AS n FROM deep_search WHERE state = 'none'").n, 3);
   assert.deepEqual({ ...row("SELECT status, c_route, c_auto, c_email_source FROM prospects WHERE id = ?", found) },
     { status: "digested", c_route: "email", c_auto: 1, c_email_source: "site-deep" });
   assert.equal(row("SELECT found_source FROM deep_search WHERE prospect_id = ?", found).found_source, "https://find-shop.test/");
@@ -164,36 +183,97 @@ test("deep search finalizes three jobs per tick and fillQueue adopts a found dra
   assert.equal(row("SELECT COUNT(*) AS n FROM outreach WHERE prospect_id = ?", found).n, 1);
 });
 
+test("robots errors queue retries six hours apart and park only after three failures", async (t) => {
+  const { env, prospect, outreach, row } = fixture(t);
+  const id = prospect("Robots Error", { status: "digested" });
+  const oid = outreach(id);
+  await routeContacts(env, { now: MONDAY });
+  const hits = [];
+  const fetchImpl = async (url) => {
+    hits.push(url);
+    if (hits.length === 1) return new Response(null, { status: 503 });
+    if (hits.length === 2) throw new DOMException("Timed out", "TimeoutError");
+    throw new TypeError("Network error");
+  };
+  const tick = (offset) => runDeepSearch(env, { now: new Date(MONDAY.getTime() + offset * 60_000), fetchImpl });
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const at = (attempt - 1) * 360;
+    await Promise.all([tick(at), tick(at)]);
+    assert.deepEqual({ ...row("SELECT state, tries FROM deep_search WHERE prospect_id = ?", id) },
+      { state: attempt < 3 ? "queued" : "none", tries: attempt });
+    assert.equal(row("SELECT c_route FROM prospects WHERE id = ?", id).c_route, attempt < 3 ? "deep" : "none");
+    assert.equal(row("SELECT auto_state FROM outreach WHERE id = ?", oid).auto_state, attempt < 3 ? null : "parked");
+    await tick(at + 359);
+    assert.equal(hits.length, attempt);
+  }
+  assert.deepEqual(hits, Array(3).fill("https://robots-error.test/robots.txt"));
+});
+
 test("Need you shows held emails only and Today shows contact route counts", async (t) => {
   const { board, connect, prospect, outreach, sqlite } = fixture(t);
   await connect();
   outreach(prospect("Held Shop", { status: "digested" }), { auto: "held", email: "info@held-shop.test" });
   outreach(prospect("Form Shop", { status: "digested" }), { auto: "form" });
-  outreach(prospect("Parked Shop", { status: "parked" }), { auto: "held" });
+  const parked = prospect("Parked Shop", { status: "digested" });
+  outreach(parked, { auto: "held" });
+  outreach(parked, { auto: "parked" });
+  const noRoute = prospect("No Route Shop", { status: "digested" });
+  outreach(noRoute, { auto: "queued", email: "info@no-route-shop.test" });
+  const checked = prospect("Checked Without Route");
+  const waiting = prospect("Waiting Shop");
   outreach(prospect("Old No Email", { status: "digested" }));
-  sqlite.exec("INSERT INTO form_jobs (prospect_id, form_url) VALUES (2, 'https://form-shop.test/contact')");
-  sqlite.exec("INSERT INTO deep_search (prospect_id, state) VALUES (3, 'none'), (4, 'queued')");
+  sqlite.exec(`UPDATE prospects SET c_route = 'none' WHERE id IN (${checked}, ${noRoute});
+    INSERT INTO form_jobs (prospect_id, form_url) VALUES (2, 'https://form-shop.test/contact'), (${parked}, 'https://parked-shop.test/contact');
+    INSERT INTO deep_search (prospect_id, state) VALUES (${checked}, 'none'), (${parked}, 'queued'), (${noRoute}, 'found'), (${waiting}, 'queued');`);
   const response = await board();
   assert.equal(response.status, 200);
   const html = await response.text();
   const needYou = html.slice(html.indexOf('id="panel-need-you"'), html.indexOf('id="panel-replies"'));
   assert.match(needYou, /Held Shop/);
   assert.doesNotMatch(needYou, /Form Shop|Parked Shop|Old No Email/);
-  assert.match(html, /Forms: 1 queued, 0 sent · Deeper search: 1 waiting, 0 found, 1 no route/);
+  assert.doesNotMatch(html, /Parked Shop|No Route Shop|Checked Without Route/);
+  assert.match(html, /<strong>0<\/strong> queued.*<strong>1<\/strong> held for you/);
+  assert.match(html, /1 more checked prospect and 0 partners/);
+  assert.match(html, /Forms: 1 queued, 0 sent · Deeper search: 1 waiting, 0 found/);
+  assert.doesNotMatch(html, /\d no route/);
 });
 
-test("Get more and the weekday digest leave no-email prospects alone when auto-send is on", async (t) => {
-  const { env, messages, board, connect, prospect, row } = fixture(t);
+test("fillQueue skips a draft parked during its MX check", async (t) => {
+  const { env, prospect, outreach, connect, row, sqlite } = fixture(t);
+  const id = prospect("Parked During Fill", { status: "digested" });
+  const oid = outreach(id, { email: "info@parked-during-fill.test" });
+  await connect();
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (value) => {
+    assert.equal(new URL(value).searchParams.get("name"), "parked-during-fill.test");
+    sqlite.prepare("UPDATE outreach SET auto_state = 'parked' WHERE id = ?").run(oid);
+    return Response.json({ Answer: [{ type: 15, data: "10 mx.parked-during-fill.test." }] });
+  };
+  assert.equal((await fillQueue(env, { now: MONDAY })).queued, 0);
+  assert.equal(row("SELECT auto_state FROM outreach WHERE id = ?", oid).auto_state, "parked");
+  assert.equal(row("SELECT COUNT(*) AS n FROM events WHERE prospect_id = ?", id).n, 0);
+});
+
+test("Get more, fillQueue and the weekday digest exclude no-route and parked prospects", async (t) => {
+  const { env, messages, board, connect, prospect, outreach, row, sqlite } = fixture(t);
   const noEmail = prospect("No Email");
+  const checkedNone = prospect("Checked None", { auto: 1 });
+  const draftNone = prospect("Draft None", { status: "digested" });
+  const parked = prospect("Draft Parked", { status: "digested" });
+  const draft = outreach(draftNone, { email: "info@draft-none.test" });
+  const parkedDraft = outreach(parked, { auto: "parked", email: "info@draft-parked.test" });
+  sqlite.prepare("UPDATE prospects SET c_route = 'none' WHERE id IN (?, ?)").run(checkedNone, draftNone);
+  assert.equal(await countReady(env.DB), 0);
   await connect();
   const response = await board("/more", "POST");
   assert.deepEqual(await response.json(), { ok: true, added: 0, queued: 0, message: "0 more queued." });
-  assert.equal(row("SELECT COUNT(*) AS n FROM outreach").n, 0);
+  assert.equal(row("SELECT COUNT(*) AS n FROM outreach").n, 2);
   prospect("Usable Email", { auto: 1 });
   assert.deepEqual(await (await board("/more", "POST")).json(), { ok: true, added: 1, queued: 1, message: "1 more queued." });
   await worker.scheduled({ cron: "0 13 * * MON-FRI" }, env);
   assert.equal(messages.length, 1);
-  assert.equal(row("SELECT COUNT(*) AS n FROM outreach").n, 1);
+  assert.equal(row("SELECT COUNT(*) AS n FROM outreach").n, 3);
   assert.equal(row("SELECT status FROM prospects WHERE id = ?", noEmail).status, "checked");
 
   await metaSet(env.DB, "auto_paused", "1");
@@ -203,6 +283,10 @@ test("Get more and the weekday digest leave no-email prospects alone when auto-s
   await worker.scheduled({ cron: "0 13 * * MON-FRI" }, env);
   assert.equal(messages.length, 2);
   assert.equal(row("SELECT status FROM prospects WHERE id = ?", digest).status, "digested");
+  assert.equal(row("SELECT status FROM prospects WHERE id = ?", checkedNone).status, "checked");
+  assert.equal(row("SELECT auto_state FROM outreach WHERE id = ?", draft).auto_state, null);
+  assert.equal(row("SELECT auto_state FROM outreach WHERE id = ?", parkedDraft).auto_state, "parked");
+  assert.doesNotMatch(JSON.stringify(messages), /Checked None|Draft None|Draft Parked/);
 });
 
 const sendTime = (hhmm) => new Date("2026-11-30T" + hhmm + ":00Z");

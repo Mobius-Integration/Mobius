@@ -42,8 +42,10 @@ export const PICK_COLUMNS = `p.id, p.domain, p.website, p.name, p.category, p.ki
 // Belt and braces for checks stored before the parked-page guard: a page with no images, no viewport tag
 // and no title is a redirect stub or parking page, not a business website.
 export const NOT_PARKED = "NOT (COALESCE(c.imgs_total, 0) = 0 AND c.viewport = 0 AND c.issues_json LIKE '%No page title%')";
-// Form and deeper-search jobs already have their own workflow.
-const MANUAL_PICK = "(p.c_route IS NULL OR p.c_route = 'email')";
+export const CONTACT_ROUTE_OPEN = "COALESCE(p.c_route, '') <> 'none' AND COALESCE((" +
+  "SELECT auto_state FROM outreach WHERE prospect_id = p.id ORDER BY id DESC LIMIT 1), '') <> 'parked'";
+// Manual drafts use email or an as-yet unassigned route.
+const MANUAL_PICK = `(p.c_route IS NULL OR p.c_route = 'email') AND ${CONTACT_ROUTE_OPEN}`;
 
 export async function pickProspects(db, limit, minScore = 0) {
   if (limit < 1) return [];

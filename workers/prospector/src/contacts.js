@@ -93,8 +93,8 @@ export function emailCandidates(html) {
   return { list, text };
 }
 
-// The best address for the business at siteUrl as { email, rank }, or null.
-export function bestEmailRanked(html, siteUrl) {
+// Ranked addresses for the business at siteUrl, retaining page order for ties.
+export function rankedEmails(html, siteUrl) {
   const { list, text } = emailCandidates(html);
   const ranks = new Map();
   for (const c of list) {
@@ -109,10 +109,11 @@ export function bestEmailRanked(html, siteUrl) {
     if (c.mailto) rank += 1;
     if (!(ranks.get(e) >= rank)) ranks.set(e, rank);
   }
-  let best = null;
-  let top = -1;
-  for (const [e, r] of ranks) if (r > top) { best = e; top = r; }
-  return best ? { email: best, rank: top } : null;
+  return Array.from(ranks, ([email, rank]) => ({ email, rank })).sort((a, b) => b.rank - a.rank);
+}
+
+export function bestEmailRanked(html, siteUrl) {
+  return rankedEmails(html, siteUrl)[0] ?? null;
 }
 
 export function bestEmail(html, siteUrl) {

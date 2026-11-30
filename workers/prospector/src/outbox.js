@@ -20,7 +20,7 @@ import { checkSite } from "../../shared/site-check.js";
 import { callAgent, validAgentUrl } from "./agent.js";
 import { PROSPECTOR_UA, findContact, emailBase, mxOk, hostOf, rootOf } from "./contacts.js";
 import { partnerGroup, lawishName } from "./partners.js";
-import { findingsFor, prepareOne, parseJson, PICK_COLUMNS, NOT_PARKED, footerText, esc, typeLabel, TEXT_SIGNATURE } from "./digest.js";
+import { findingsFor, prepareOne, parseJson, PICK_COLUMNS, NOT_PARKED, footerText, esc, typeLabel, TEXT_SIGNATURE, CONTACT_ROUTE_OPEN } from "./digest.js";
 import { markProspect, matchSentCopy, whenLabel } from "./marks.js";
 import { recordReply, processReplies } from "./replykit.js";
 import { verifyInBrowser } from "./writeup.js";
@@ -120,10 +120,14 @@ async function dayCounts(db, ymd) {
   const from = sqlTime(etToUtc(ymd, 0, 0));
   const to = sqlTime(etToUtc(addDays(ymd, 1), 0, 0));
   const [a, b, c, d] = await db.batch([
-    db.prepare("SELECT COUNT(*) AS n FROM outreach WHERE sent_via = 'auto' AND sent_at >= ? AND sent_at < ?").bind(from, to),
-    db.prepare("SELECT COUNT(*) AS n FROM touches WHERE state = 'sent' AND sent_at >= ? AND sent_at < ?").bind(from, to),
-    db.prepare("SELECT COUNT(*) AS n FROM outreach WHERE auto_state = 'queued' AND send_at >= ? AND send_at < ?").bind(from, to),
-    db.prepare("SELECT COUNT(*) AS n FROM touches WHERE state = 'queued' AND due_at < ?").bind(to),
+    db.prepare(`SELECT COUNT(*) AS n FROM outreach o JOIN prospects p ON p.id = o.prospect_id
+      WHERE o.sent_via = 'auto' AND o.sent_at >= ? AND o.sent_at < ? AND ${CONTACT_ROUTE_OPEN}`).bind(from, to),
+    db.prepare(`SELECT COUNT(*) AS n FROM touches t JOIN prospects p ON p.id = t.prospect_id
+      WHERE t.state = 'sent' AND t.sent_at >= ? AND t.sent_at < ? AND ${CONTACT_ROUTE_OPEN}`).bind(from, to),
+    db.prepare(`SELECT COUNT(*) AS n FROM outreach o JOIN prospects p ON p.id = o.prospect_id
+      WHERE o.auto_state = 'queued' AND o.send_at >= ? AND o.send_at < ? AND ${CONTACT_ROUTE_OPEN}`).bind(from, to),
+    db.prepare(`SELECT COUNT(*) AS n FROM touches t JOIN prospects p ON p.id = t.prospect_id
+      WHERE t.state = 'queued' AND t.due_at < ? AND ${CONTACT_ROUTE_OPEN}`).bind(to),
   ]);
   const n = (r) => (r.results && r.results[0] && r.results[0].n) || 0;
   return { sentInitial: n(a), sentFollow: n(b), queuedInitial: n(c), followDue: n(d) };
@@ -137,9 +141,12 @@ export async function autoSummary(env, now = new Date()) {
   const [counts, row] = await Promise.all([
     dayCounts(env.DB, ymd),
     env.DB.batch([
-      env.DB.prepare("SELECT MIN(send_at) AS next, COUNT(*) AS queued FROM outreach WHERE auto_state = 'queued'"),
-      env.DB.prepare("SELECT COUNT(*) AS n FROM outreach WHERE auto_state = 'held'"),
-      env.DB.prepare("SELECT COUNT(*) AS n FROM touches WHERE state = 'queued'"),
+      env.DB.prepare(`SELECT MIN(o.send_at) AS next, COUNT(*) AS queued FROM outreach o JOIN prospects p ON p.id = o.prospect_id
+        WHERE o.auto_state = 'queued' AND ${CONTACT_ROUTE_OPEN}`),
+      env.DB.prepare(`SELECT COUNT(*) AS n FROM outreach o JOIN prospects p ON p.id = o.prospect_id
+        WHERE o.auto_state = 'held' AND ${CONTACT_ROUTE_OPEN}`),
+      env.DB.prepare(`SELECT COUNT(*) AS n FROM touches t JOIN prospects p ON p.id = t.prospect_id
+        WHERE t.state = 'queued' AND ${CONTACT_ROUTE_OPEN}`),
     ]),
   ]);
   const first = (r) => (r.results && r.results[0]) || {};
@@ -188,7 +195,7 @@ async function candidates(env, ymd, limit, kind) {
   const holdRestaurants = restaurantHold("restaurants", ymd) ? 1 : 0;
   const cols = `SELECT ${PICK_COLUMNS} FROM prospects p JOIN checks c ON c.id = (SELECT MAX(id) FROM checks WHERE prospect_id = p.id)`;
   const common = `p.status = 'checked' AND p.sightings < 3 AND p.domain NOT IN (SELECT value FROM suppression) AND ${NOT_PARKED}
-        AND (p.c_checked_at IS NULL OR p.c_auto = 1) AND NOT (p.category = 'restaurants' AND ${holdRestaurants} = 1)`;
+        AND ${CONTACT_ROUTE_OPEN} AND (p.c_checked_at IS NULL OR p.c_auto = 1) AND NOT (p.category = 'restaurants' AND ${holdRestaurants} = 1)`;
   if (kind === "partner") {
     const { PARTNER_PRIORITY_SQL } = await import("./partners.js");
     const { results } = await env.DB.prepare(`${cols} WHERE p.track = 'partner' AND ${common} ORDER BY ${PARTNER_PRIORITY_SQL}, p.id LIMIT ?`).bind(limit).all();
@@ -217,10 +224,12 @@ function queueStatements(db, item, sendAt, quoted) {
   // Subject test since 2026-11-25: A = the finding-specific subject from the draft, B = a plain question.
   const subject = variant === "A" && draft.model === "template" ? draft.subject : variant ? VARIANT_SUBJECT[variant](p.name) : draft.subject;
   return [
-    db.prepare("INSERT INTO outreach (prospect_id, digest_date, draft_subject, draft_body, model, contact_email, contact_url, contact_form, angle, auto_state, send_at, quoted, variant) VALUES (?,?,?,?,?,?,?,?,?,'queued',?,?,?)")
-      .bind(p.id, new Date().toISOString().slice(0, 10), subject, full, draft.model, contact.email, contact.url ? String(contact.url).slice(0, 500) : null, contact.form ? 1 : 0, draft.angle || null, sqlTime(sendAt), JSON.stringify(quoted), variant),
-    db.prepare("UPDATE prospects SET status='digested', updated_at=datetime('now') WHERE id=? AND status='checked'").bind(p.id),
-    db.prepare("INSERT INTO events (prospect_id, action, via, detail) VALUES (?, 'queued', 'auto', ?)").bind(p.id, `send ${sqlTime(sendAt)} UTC`),
+    db.prepare(`INSERT INTO outreach (prospect_id, digest_date, draft_subject, draft_body, model, contact_email, contact_url, contact_form, angle, auto_state, send_at, quoted, variant)
+      SELECT p.id, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ? FROM prospects p
+      WHERE p.id = ? AND p.status = 'checked' AND ${CONTACT_ROUTE_OPEN}`)
+      .bind(new Date().toISOString().slice(0, 10), subject, full, draft.model, contact.email, contact.url ? String(contact.url).slice(0, 500) : null, contact.form ? 1 : 0, draft.angle || null, sqlTime(sendAt), JSON.stringify(quoted), variant, p.id),
+    db.prepare("UPDATE prospects SET status='digested', updated_at=datetime('now') WHERE id=? AND changes() > 0").bind(p.id),
+    db.prepare("INSERT INTO events (prospect_id, action, via, detail) SELECT ?, 'queued', 'auto', ? WHERE changes() > 0").bind(p.id, `send ${sqlTime(sendAt)} UTC`),
   ];
 }
 
@@ -250,7 +259,7 @@ export async function fillQueue(env, { now = new Date(), maxScan = 60, rand = Ma
        JOIN outreach o ON o.id = (SELECT MAX(id) FROM outreach WHERE prospect_id = p.id)
        LEFT JOIN checks c ON c.id = (SELECT MAX(id) FROM checks WHERE prospect_id = p.id)
       WHERE p.status = 'digested' AND o.auto_state IS NULL AND o.founder_status = 'drafted' AND o.contact_email IS NOT NULL
-        AND p.domain NOT IN (SELECT value FROM suppression) ORDER BY p.score DESC, p.id LIMIT 30`,
+        AND ${CONTACT_ROUTE_OPEN} AND p.domain NOT IN (SELECT value FROM suppression) ORDER BY p.score DESC, p.id LIMIT 30`,
   ).all();
   for (const r of adopt.results || []) {
     if (picked.length >= room) break;
@@ -304,17 +313,24 @@ export async function fillQueue(env, { now = new Date(), maxScan = 60, rand = Ma
     const at = slots[i];
     if (pk.adopt) {
       const r = pk.adopt;
-      await db.batch([
-        db.prepare("UPDATE outreach SET auto_state='queued', send_at=?, quoted=?, updated_at=datetime('now') WHERE id=?").bind(sqlTime(at), JSON.stringify(pk.quoted), r.oid),
-        db.prepare("INSERT INTO events (prospect_id, action, via, detail) VALUES (?, 'queued', 'auto', ?)").bind(r.id, `adopted; send ${sqlTime(at)} UTC`),
+      const [updated] = await db.batch([
+        db.prepare(`UPDATE outreach AS o SET auto_state='queued', send_at=?, quoted=?, updated_at=datetime('now')
+          WHERE o.id = ? AND o.auto_state IS NULL AND o.founder_status = 'drafted' AND o.contact_email = ?
+            AND EXISTS (SELECT 1 FROM prospects p WHERE p.id = o.prospect_id AND p.status = 'digested'
+              AND ${CONTACT_ROUTE_OPEN} AND o.id = (SELECT MAX(id) FROM outreach WHERE prospect_id = p.id))`)
+          .bind(sqlTime(at), JSON.stringify(pk.quoted), r.oid, r.o_email),
+        db.prepare("INSERT INTO events (prospect_id, action, via, detail) SELECT ?, 'queued', 'auto', ? WHERE changes() > 0")
+          .bind(r.id, `adopted; send ${sqlTime(at)} UTC`),
       ]);
+      if (!updated.meta?.changes) continue;
       names.push({ name: r.name, kind: typeLabel(r), at: at.toISOString() });
     } else {
-      await db.batch(queueStatements(db, pk.item, at, pk.quoted));
+      const [inserted] = await db.batch(queueStatements(db, pk.item, at, pk.quoted));
+      if (!inserted.meta?.changes) continue;
       names.push({ name: pk.item.p.name, kind: typeLabel(pk.item.p), at: at.toISOString() });
     }
   }
-  return { queued: picked.length, ymd, cap, scanned, names };
+  return { queued: names.length, ymd, cap, scanned, names };
 }
 
 // ---------------------------------------------------------------------------

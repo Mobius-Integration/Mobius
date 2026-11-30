@@ -18,7 +18,7 @@
 
 import { checkBoard, checkDevice, deviceCookie, boardPath, boardUrl, homeUrl, homeText } from "./tokens.js";
 import { markProspect, statusLabel, ACTIONS, whenLabel } from "./marks.js";
-import { esc, button, formText, typeLabel, PARTNER_NOTE, findingsFor, prepareItems, recordDigest } from "./digest.js";
+import { esc, button, formText, typeLabel, PARTNER_NOTE, findingsFor, prepareItems, recordDigest, CONTACT_ROUTE_OPEN } from "./digest.js";
 import { composeLinks, platformOf, writeLink } from "./compose.js";
 import { hostOf } from "./contacts.js";
 import { sendToFounder } from "./mail.js";
@@ -330,36 +330,39 @@ const COLUMNS = `p.id, p.domain, p.website, p.name, p.category, p.kind, p.track,
 async function loadBoard(env) {
   const db = env.DB;
   const [ready, done, stats, writeups, replies, results, contacts] = await db.batch([
-    db.prepare(`SELECT ${COLUMNS} WHERE p.status = 'digested'
+    db.prepare(`SELECT ${COLUMNS} WHERE p.status = 'digested' AND ${CONTACT_ROUTE_OPEN}
       AND COALESCE(o.auto_state, '') != 'form' AND COALESCE(p.c_route, '') != 'deep'
       ORDER BY CASE WHEN o.auto_state IN ('queued','held') THEN 0 ELSE 1 END, p.score DESC, p.id LIMIT 60`),
-    db.prepare(`SELECT ${COLUMNS} WHERE p.status IN ('sent','skipped','suppressed') AND p.updated_at >= datetime('now','-30 days') ORDER BY p.updated_at DESC LIMIT 60`),
+    db.prepare(`SELECT ${COLUMNS} WHERE p.status IN ('sent','skipped','suppressed') AND ${CONTACT_ROUTE_OPEN}
+      AND p.updated_at >= datetime('now','-30 days') ORDER BY p.updated_at DESC LIMIT 60`),
     db.prepare(
       `SELECT
          (SELECT COUNT(*) FROM outreach WHERE founder_status = 'sent' AND COALESCE(sent_at, updated_at) >= datetime('now','-7 days')) AS sent7,
          (SELECT COUNT(*) FROM outreach WHERE founder_status = 'sent') AS sent_all,
          (SELECT COUNT(*) FROM outreach WHERE replied_at IS NOT NULL) AS replies,
-         (SELECT COUNT(*) FROM prospects WHERE status = 'checked' AND track = 'client' AND sightings < 3 AND score >= ? AND domain NOT IN (SELECT value FROM suppression)) AS pool,
-         (SELECT COUNT(*) FROM prospects WHERE status = 'checked' AND track = 'partner' AND sightings < 3 AND domain NOT IN (SELECT value FROM suppression)) AS partners`,
+         (SELECT COUNT(*) FROM prospects p WHERE status = 'checked' AND track = 'client' AND ${CONTACT_ROUTE_OPEN}
+           AND sightings < 3 AND score >= ? AND domain NOT IN (SELECT value FROM suppression)) AS pool,
+         (SELECT COUNT(*) FROM prospects p WHERE status = 'checked' AND track = 'partner' AND ${CONTACT_ROUTE_OPEN}
+           AND sightings < 3 AND domain NOT IN (SELECT value FROM suppression)) AS partners`,
     ).bind(num(env.MIN_SCORE, 30, 0, 100)),
     // The newest write-up and the newest reply for each prospect (the reply kit, src/replykit.js).
     db.prepare("SELECT prospect_id, MAX(id) AS wid FROM writeups WHERE kv_key IS NOT NULL AND created_at >= datetime('now', '-120 days') GROUP BY prospect_id"),
-    db.prepare("SELECT r.prospect_id, r.state, r.intent, r.thread_id, r.text, r.note FROM replies r WHERE r.id IN (SELECT MAX(id) FROM replies GROUP BY prospect_id)"),
+    db.prepare(`SELECT r.prospect_id, r.state, r.intent, r.thread_id, r.text, r.note FROM replies r JOIN prospects p ON p.id = r.prospect_id
+      WHERE r.id IN (SELECT MAX(id) FROM replies GROUP BY prospect_id) AND ${CONTACT_ROUTE_OPEN}`),
     // Every business emailed so far, for the results panel.
     db.prepare(
       `SELECT p.track, p.kind, p.category, p.name, o.variant, o.angle, o.replied_at IS NOT NULL AS replied, o.bounced_at IS NOT NULL AS bounced,
               EXISTS (SELECT 1 FROM clicks k WHERE k.outreach_id=o.id AND k.likely_bot=0) AS clicked,
               EXISTS (SELECT 1 FROM replies r WHERE r.prospect_id = p.id AND r.intent IN ('yes', 'question', 'call')) AS interested
          FROM outreach o JOIN prospects p ON p.id = o.prospect_id
-        WHERE o.founder_status = 'sent' AND o.id = (SELECT MAX(id) FROM outreach WHERE prospect_id = p.id)`,
+        WHERE o.founder_status = 'sent' AND ${CONTACT_ROUTE_OPEN} AND o.id = (SELECT MAX(id) FROM outreach WHERE prospect_id = p.id)`,
     ),
     db.prepare(`SELECT
       (SELECT value FROM meta WHERE key = 'forms_paused') AS forms_paused,
-      (SELECT COUNT(*) FROM form_jobs WHERE state = 'queued') AS forms_queued,
-      (SELECT COUNT(*) FROM form_jobs WHERE state IN ('submitted','unconfirmed')) AS forms_sent,
-      (SELECT COUNT(*) FROM deep_search WHERE state IN ('queued','searching')) AS deep_waiting,
-      (SELECT COUNT(*) FROM deep_search WHERE state = 'found') AS deep_found,
-      (SELECT COUNT(*) FROM deep_search WHERE state = 'none') AS deep_none`),
+      (SELECT COUNT(*) FROM form_jobs f JOIN prospects p ON p.id = f.prospect_id WHERE f.state = 'queued' AND ${CONTACT_ROUTE_OPEN}) AS forms_queued,
+      (SELECT COUNT(*) FROM form_jobs f JOIN prospects p ON p.id = f.prospect_id WHERE f.state IN ('submitted','unconfirmed') AND ${CONTACT_ROUTE_OPEN}) AS forms_sent,
+      (SELECT COUNT(*) FROM deep_search d JOIN prospects p ON p.id = d.prospect_id WHERE d.state IN ('queued','searching') AND ${CONTACT_ROUTE_OPEN}) AS deep_waiting,
+      (SELECT COUNT(*) FROM deep_search d JOIN prospects p ON p.id = d.prospect_id WHERE d.state = 'found' AND ${CONTACT_ROUTE_OPEN}) AS deep_found`),
   ]);
   return {
     contacts: contacts.results?.[0] || {},
@@ -633,7 +636,7 @@ ${env.DISCORD_APP_ID && env.DISCORD_PUBLIC_KEY ? `<div class="row"><label for="d
 ${[["today","Today",0], ["need-you","Need you",needYou.length], ["replies","Replies",replyCount], ["outreach","Outreach",0], ["prospects","Prospects",0], ["results","Results",0], ["site-traffic","Site traffic",0], ["how","How it works",0]].map(([id,label,count]) => `<button class="tab" id="tab-${id}" role="tab" aria-selected="false" aria-controls="panel-${id}" tabindex="-1" data-tab="${id}">${label}${count ? ` <span class="tab-count">${count}</span>` : ""}</button>`).join("")}
 </nav>
 <div class="tab-panel" id="panel-today" role="tabpanel" aria-labelledby="tab-today">${autoPanel(sum, contacts.forms_paused === "1", "h-auto")}
-<p class="muted">Forms: ${contacts.forms_queued || 0} queued, ${contacts.forms_sent || 0} sent · Deeper search: ${contacts.deep_waiting || 0} waiting, ${contacts.deep_found || 0} found, ${contacts.deep_none || 0} no route</p>
+<p class="muted">Forms: ${contacts.forms_queued || 0} queued, ${contacts.forms_sent || 0} sent · Deeper search: ${contacts.deep_waiting || 0} waiting, ${contacts.deep_found || 0} found</p>
 ${queued.length ? `<section aria-labelledby="h-queued"><h2 id="h-queued">Sending automatically</h2><p class="muted">These go out by themselves at the time shown, after a fresh look at their site. Tap Cancel this send to take one back.</p>${queued.map((r) => card(r, env, platform, ctx)).join("\n")}</section>` : `<p class="empty">Nothing is scheduled to send right now.</p>`}</div>
 <div class="tab-panel" id="panel-need-you" role="tabpanel" aria-labelledby="tab-need-you"><section aria-labelledby="h-ready"><h2 id="h-ready">Need you</h2>${needYou.length ? needYou.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">No emails are held for review.</p>`}</section></div>
 <div class="tab-panel" id="panel-replies" role="tabpanel" aria-labelledby="tab-replies">${repliedDone.length ? `<section aria-labelledby="h-replies"><h2 id="h-replies">Replies and write-ups</h2>${repliedDone.map((r) => card(r, env, platform, ctx)).join("\n")}</section>` : `<p class="empty">No recent replies or write-ups.</p>`}</div>

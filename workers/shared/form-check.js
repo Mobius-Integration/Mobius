@@ -9,6 +9,10 @@ const rawTags = /<(script|style|template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 export const visibleText = (html) => decode(String(html || "").replace(/<!--[\s\S]*?-->|<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
 const words = (s) => s.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().replace(/[\W_]+/g, " ").trim();
 
+const numberWord = "(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)";
+const operand = `(?:\\d+|${numberWord}(?:[ -](?:and )?${numberWord}){0,5})`;
+const wordMath = `${operand}\\s+(?:plus|minus|times|multiplied by|divided by)\\s+${operand}|(?:sum of|add)\\s+${operand}\\s+and\\s+${operand}`;
+
 const BOT_CHECKS = [
   ["reCAPTCHA", /recaptcha/i],
   ["hCaptcha", /h[-_ ]?captcha/i],
@@ -20,7 +24,11 @@ const BOT_CHECKS = [
   ["WPForms CAPTCHA", /wpforms[\w /-]*captcha/i],
   ["Contact Form 7 CAPTCHA", /(?:contact-form-7|wpcf7|cf7)[\w /-]*captcha|really-simple-captcha|captchac|captchar/i],
   ["Cloudflare challenge", /cf[-_]chl|_cf_chl_opt|\/cdn-cgi\/challenge-platform|checking your browser|just a moment\s*(?:…|\.{3})|enable javascript and cookies to continue|attention required[^<]{0,30}cloudflare|sorry, you have been blocked/i],
-  ["Math challenge", /\b\d+\s*[+×÷−*]\s*\d+\b|\b\d+\s+(?:-|\/)\s+\d+\b|\b\d+\s*[-/]\s*\d+\s*[=?]|\bwhat\s+is\s+\d+\s*(?:[+\-×÷−*/]|plus|minus|times)\s*\d+|\b(?:solve|answer|security|verification|simple)\b.{0,35}\b(?:math|arithmetic|equation)\b|math[-_ ]?(?:quiz|challenge|question|captcha)/i],
+  ["Math challenge", new RegExp([
+    /\b\d+\s*[+×÷−*]\s*\d+\b|\b\d+\s+(?:-|\/)\s+\d+\b|\b\d+\s*[-/]\s*\d+\s*[=?]/.source,
+    /\bwhat\s+is\s+\d+\s*[+\-×÷−*/]\s*\d+|\b(?:solve|answer|security|verification|simple)\b.{0,35}\b(?:math|arithmetic|equation)\b|math[-_ ]?(?:quiz|challenge|question|captcha)/.source,
+    `\\b(?:${wordMath})\\b`,
+  ].join("|"), "i")],
   ["Robot verification", /\b(?:i\s*(?:['’]\s*m|am)|you are)\s+not\s+a\s+robot\b|\b(?:verify|prove|confirm)\s+(?:that\s+)?(?:you(?:['’]re| are)\s+)?(?:a\s+)?human\b|\bhuman verification\b/i],
   ["CAPTCHA or verification challenge", /captcha|data-sitekey|anti[-_ ]?bot|bot[-_ ]?(?:check|protection|verification)|geetest|arkoselabs|funcaptcha|security[-_ ]?(?:check|question|challenge)|(?:enter|type)\s+(?:the\s+)?(?:characters|code)\s+(?:shown|in the image)/i],
 ];
@@ -40,13 +48,13 @@ export function botCheck(html) {
   return BOT_CHECKS.find(([, pattern]) => pattern.test(candidate))?.[0] ?? null;
 }
 
-const barred = "(?:unsolicited|solicitation|sales|marketing|vendors?|advertis(?:ing|ers?)|promotional|pitches|seo (?:offers|services))";
-const prohibited = new RegExp("\\b(?:no|not (?:intended |to be used |available )?for|never for|(?:do not|don't|does not|won't) (?:accept|allow|respond to|welcome|use.{0,35}for)|please (?:do not|don't) (?:send|contact us (?:with|for)|use.{0,35}for))\\s+(?:(?:any|business|commercial|third[- ]party|new|external)\\s+){0,3}" + barred, "i");
+const barred = "(?:unsolicited|solicit(?:ing|ations?|ors?)|sales|marketing|vendors?|advertis(?:ing|ers?)|promotional|pitches|seo (?:offers|services))";
+const prohibited = new RegExp("\\b(?:no|not (?:intended |to be used |available )?for|never for|not (?:currently )?accepting|(?:do not|don't|does not|won't) (?:accept|allow|respond to|welcome|use.{0,35}for)|please (?:do not|don't) (?:send|contact us (?:with|for)|use.{0,35}for))\\s+(?:(?:any|business|commercial|third[- ]party|new|external)\\s+){0,3}" + barred + "\\b", "i");
 
 export function policyBlock(pageText) {
   const s = visibleText(pageText).replace(/[’‘]/g, "'");
   return prohibited.test(s) ||
-    /\b(?:solicitations?|sales (?:pitches?|inquiries)|marketing (?:inquiries|messages)|vendor (?:inquiries|requests|proposals))\b.{0,35}\b(?:prohibited|not (?:accepted|welcome|permitted|allowed|considered)|will be ignored)\b|\b(?:customers?|existing clients?|patients?|support) (?:inquiries )?only\b|\b(?:only for|exclusively for) (?:customer support|current patients|existing clients)\b|\b(?:no|do not accept) (?:cold calls|business pitches|third[- ]party offers)\b|\b(?:do not|don't) (?:accept|welcome).{0,25}\b(?:from vendors|sales pitches|solicitations)\b/i.test(s)
+    /\b(?:soliciting|solicitations?|solicitors?|sales (?:calls?|pitches?|inquiries)|marketing (?:inquiries|messages)|vendor (?:inquiries|requests|proposals))\b.{0,35}\b(?:prohibited|not (?:accepted|welcome|permitted|allowed|considered)|will be ignored)\b|\b(?:customers?|existing clients?|patients?|support) (?:inquiries )?only\b|\b(?:only for|exclusively for) (?:customer support|current patients|existing clients)\b|\b(?:no|do not accept) (?:cold calls|business pitches|third[- ]party offers)\b|\b(?:do not|don't) (?:accept|welcome).{0,25}\b(?:from vendors|sales pitches|solicitations)\b|\b(?:do not|don't) (?:please )?solicit\b/i.test(s)
     ? "Page restricts solicitations or commercial inquiries" : null;
 }
 
@@ -73,7 +81,10 @@ function controls(html) {
   for (const m of clean.matchAll(/<\/?([a-z][\w:-]*)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>|[^<]+/gi)) {
     const tag = m[1]?.toLowerCase();
     if (!tag) {
-      for (const node of stack) if (node.tag === "label" || node.tag === "option") node.text += " " + m[0];
+      const insideSelect = stack.some((node) => node.tag === "select");
+      for (const node of stack) {
+        if (node.tag === "option" || (node.tag === "label" && !insideSelect)) node.text += " " + m[0];
+      }
       continue;
     }
     if (m[0][1] === "/") {
@@ -102,7 +113,7 @@ function controls(html) {
     const type = (f.a.type || (f.tag === "button" ? "submit" : "text")).toLowerCase();
     const required = "required" in f.a || f.a["aria-required"] === "true" || /\*\s*$|\b(?:is )?required\b/i.test(label || "");
     const name = f.a.name || f.a.id || visibleText(label || f.a["aria-label"] || "") || "field " + (index + 1);
-    const prompt = words(decode(label || f.a["aria-label"] || f.a.title || ""));
+    const prompt = words(decode(label || f.a["aria-label"] || f.a.title || f.a.placeholder || ""));
     return { ...f, index, identity, prompt, type, required, name, skip: f.skip || type === "hidden" || "disabled" in f.a || honeypot.test(identity) };
   });
 }
@@ -151,18 +162,29 @@ export function classifyForm(formHtml, pageText = "") {
   return { kind: "other", reason: "Form is not clearly for general contact" };
 }
 
-function fieldKey({ tag, type, identity }) {
-  if (type === "email" || /\be ?mail(?: address)?\b/.test(identity)) return "email";
-  if (type === "tel" || /\b(?:phone|telephone|mobile|tel)\b/.test(identity)) return "phone";
-  if (type === "url" || /\b(?:web ?site|web ?page|site url)\b/.test(identity)) return "website";
-  if (/\b(?:company|business|organization|organisation)\b/.test(identity)) return "company";
-  if (/\b(?:first|given|forename|fname)\b/.test(identity)) return "firstName";
-  if (/\b(?:last|family|surname|lname)\b/.test(identity)) return "lastName";
-  if (/\b(?:full ?name|name)\b/.test(identity)) return "name";
-  if (/\b(?:subject|topic)\b/.test(identity)) return "subject";
-  if (/\b(?:message|comments?|inquiry|enquiry|questions?)\b/.test(identity) ||
-      (tag === "textarea" && /\b(?:how can we help|what can we help you with)\b/.test(identity))) return "message";
-  return null;
+const fieldLabels = [
+  ["email", /^(?:contact |work |business )?e ?mail(?: address)?$/],
+  ["phone", /^(?:contact |work |business )?(?:phone|telephone|mobile|tel)(?: phone)?(?: number)?$/],
+  ["website", /^(?:(?:company |business )?(?:web ?site|web ?page)(?: (?:url|address))?|(?:site )?url)$/],
+  ["company", /^(?:(?:company|business)(?: name)?|name of (?:your |the )?(?:company|business))$/],
+  ["firstName", /^(?:(?:first|given)(?: name)?|forename|fname)$/],
+  ["lastName", /^(?:(?:last|family)(?: name)?|surname|lname)$/],
+  ["name", /^(?:(?:full|contact|first and last) )?name$|^fullname$/],
+  ["subject", /^(?:subject|topic)(?: of (?:your )?(?:message|inquiry|enquiry))?$/],
+  ["message", /^(?:message|comments?|inquiry|enquiry|questions?)(?: here)?$/],
+];
+const fieldTypes = { email: "email", tel: "phone", url: "website" };
+
+function fieldKey({ tag, type, prompt, a }) {
+  // A visible prompt takes precedence over a generic name or ID assigned by a form builder.
+  const labels = prompt ? [prompt] : [a.name, a.id, a.autocomplete].map((value) => words(value || ""));
+  for (const label of labels) {
+    const field = label.replace(/^(?:please )?(?:enter |provide |write )?(?:your )?|\s+(?:optional|required)$/g, "");
+    const key = fieldLabels.find(([, pattern]) => pattern.test(field))?.[0];
+    if (key) return key;
+    if (tag === "textarea" && /^(?:how can we help(?: you)?|what can we help you with)$/.test(field)) return "message";
+  }
+  return prompt ? null : fieldTypes[type] ?? null;
 }
 
 export function mapFields(formHtml) {
@@ -171,8 +193,6 @@ export function mapFields(formHtml) {
     if (f.skip || ["submit", "reset", "button", "image"].includes(f.type)) continue;
     const key = fieldKey(f);
     const freeText = f.tag === "textarea" || (f.tag === "input" && ["text", "email", "tel", "url", "search"].includes(f.type));
-    const contactConsent = f.type === "checkbox" &&
-      /^(?:yes )?(?:(?:i )?(?:agree|consent) to be contacted|(?:i )?give (?:you )?permission to contact me|you (?:may|can) contact me)(?: by email)?(?: (?:about|regarding) (?:my|this) (?:message|inquiry|enquiry|request))?(?: required)?$/.test(f.prompt);
     const unsupported = /\b(?:price|budget|requested service|service requested|preferred|confirmation code|password|postal|zip|street address|project details|project description|company size|business type|industry|number of employees|personal email|home phone|personal phone|pet name|child name|emergency contact)\b/.test(f.identity) || intake.test(f.identity);
     const generalTopic = f.tag === "select" && key === "subject" ? f.options?.findIndex((option) =>
       !option.skip && !("disabled" in option.a) && option.a.value !== "" &&
@@ -181,9 +201,7 @@ export function mapFields(formHtml) {
       fills.push({ name: f.name, index: f.index, key: "generalTopic", optionIndex: generalTopic });
     } else if (!unsupported && !("readonly" in f.a) && freeText && key && (key !== "phone" || f.required)) {
       fills.push({ name: f.name, index: f.index, key });
-    } else if (!("readonly" in f.a) && f.required && contactConsent) {
-      fills.push({ name: f.name, index: f.index, key: "contactConsent" });
-    } else if (f.required || (f.type === "checkbox" && "checked" in f.a && !contactConsent)) blockers.push(f.name);
+    } else if (f.required || (f.type === "checkbox" && "checked" in f.a)) blockers.push(f.name);
   }
   return { fills, blockers };
 }

@@ -1,14 +1,14 @@
 // Read-only GETs on the business's own site, under the MobiusProspector user agent.
 // Check robots before each path (including redirect targets). Use only addresses published in plain text.
 import { readCapped } from "../../shared/site-check.js";
-import { bestEmailRanked, emailBase, hasObfuscatedEmail, hostOf, hrefOf, labelOf, mxOk, PROSPECTOR_UA, robotsAllows } from "./contacts.js";
+import { emailBase, hostOf, hrefOf, labelOf, mxOk, PROSPECTOR_UA, rankedEmails, robotsAllows } from "./contacts.js";
 import { footerText, TEXT_SIGNATURE } from "./digest.js";
-import { etParts, restaurantHold } from "./outbox-rules.js";
+import { etParts, restaurantHold, sqlTime } from "./outbox-rules.js";
 
 const PAGE_BYTES = 150 * 1024;
 const PDF_BYTES = 1024 * 1024;
 const MAX_PAGES = 12;
-const SITEMAP_CHILDREN = 3;
+const MAX_SITEMAPS = 10;
 const HINT = /\b(privacy|terms|accessibility|about|team|staff|locations?|faqs?|questions|menus?|contact)\b|get in touch/i;
 const PDF = /\.pdf$/i;
 const OTHER_FILE = /\.(?:docx?|xlsx?|pptx?|jpg|jpeg|png|webp|svg|gif|zip|mp[34]|xml|gz)$/i;
@@ -27,6 +27,21 @@ function ownUrl(value, from, host) {
 function pathHint(url) {
   try { return decodeURIComponent(url.pathname).replaceAll("_", " "); }
   catch { return url.pathname; }
+}
+
+function robotsPath(url) {
+  const decode = (path) => path.replace(/(?:%[\da-f]{2})+/gi, (escaped) => {
+    try { return decodeURIComponent(escaped); }
+    catch { return escaped.replace(/%[0-7][\da-f]/gi, decodeURIComponent); }
+  });
+  const normalized = new URL(url);
+  normalized.pathname = decode(url.pathname).replaceAll("%", "%25").replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  return decode(normalized.pathname) + url.search;
+}
+
+function plainEmailMarkup(html) {
+  return html.replace(/<(a|span)\b(?=[^>]*(?:\bdata-cfemail\b|\/cdn-cgi\/l\/email-protection))[^>]*>[\s\S]*?<\/\1\s*>/gi,
+    (markup) => " ".repeat(markup.length));
 }
 
 function sitemapLinks(xml) {
@@ -61,6 +76,8 @@ export async function searchOwnSite(p, { fetchImpl = fetch } = {}) {
   const robots = new Map();
   const seen = new Set();
   let requests = 0;
+  let sitemapsFetched = 0;
+  let robotsUnavailable = false;
   const get = (url) => fetchImpl(url.href, {
     method: "GET", redirect: "manual", headers: { "User-Agent": PROSPECTOR_UA }, signal: AbortSignal.timeout(4000),
   });
@@ -72,7 +89,7 @@ export async function searchOwnSite(p, { fetchImpl = fetch } = {}) {
       let rules = null;
       try {
         const res = await get(url);
-        if (res.ok && res.body) rules = await readCapped(res, 32 * 1024);
+        if (res.ok) rules = res.body ? await readCapped(res, 32 * 1024) : "";
         else {
           await res.body?.cancel();
           if (res.status === 404 || res.status === 410) rules = "";
@@ -84,13 +101,19 @@ export async function searchOwnSite(p, { fetchImpl = fetch } = {}) {
   }
 
   async function read(url, kind) {
-    for (let redirects = 0; url && redirects <= 2 && requests < MAX_PAGES; redirects++) {
+    for (let redirects = 0; url && redirects <= 2 && requests < MAX_PAGES && !robotsUnavailable; redirects++) {
+      if (kind === "sitemap" && sitemapsFetched >= MAX_SITEMAPS) return null;
       if (seen.has(url.href)) return null;
       seen.add(url.href);
       const rules = await rulesFor(url.origin);
-      if (rules === null || !robotsAllows(rules, url.pathname + url.search)) return null;
+      if (rules === null) {
+        robotsUnavailable = true;
+        return null;
+      }
+      if (!robotsAllows(rules, robotsPath(url)) || !robotsAllows(rules, url.pathname + url.search)) return null;
       sources.push(url.href);
       requests++;
+      if (kind === "sitemap") sitemapsFetched++;
       try {
         const res = await get(url);
         if ([301, 302, 303, 307, 308].includes(res.status)) {
@@ -121,24 +144,18 @@ export async function searchOwnSite(p, { fetchImpl = fetch } = {}) {
     else if (!OTHER_FILE.test(u.pathname) && HINT.test(label + " " + pathHint(u))) pages.set(u.href, u);
   }
 
-  const sitemap = await read(new URL("/sitemap.xml", start), "sitemap");
-  if (sitemap) {
-    const links = sitemapLinks(sitemap.body);
-    if (/<sitemapindex\b/i.test(sitemap.body)) {
-      const children = new Map();
-      for (const value of links) {
-        const u = ownUrl(value, sitemap.url, host);
-        if (u && !seen.has(u.href)) children.set(u.href, u);
-        if (children.size >= SITEMAP_CHILDREN) break;
-      }
-      for (const u of children.values()) {
-        const child = await read(u, "sitemap");
-        if (child && !/<sitemapindex\b/i.test(child.body)) {
-          for (const value of sitemapLinks(child.body)) add(value, child.url);
-        }
-      }
-    } else {
-      for (const value of links) add(value, sitemap.url);
+  const rootSitemap = new URL("/sitemap.xml", start);
+  const sitemaps = new Map([[rootSitemap.href, rootSitemap]]);
+  for (const u of sitemaps.values()) {
+    if (robotsUnavailable || sitemapsFetched >= MAX_SITEMAPS || requests >= MAX_PAGES) break;
+    const sitemap = await read(u, "sitemap");
+    if (!sitemap) continue;
+    const index = /<sitemapindex\b/i.test(sitemap.body);
+    for (const value of sitemapLinks(sitemap.body)) {
+      if (index) {
+        const child = ownUrl(value, sitemap.url, host);
+        if (child && !seen.has(child.href)) sitemaps.set(child.href, child);
+      } else add(value, sitemap.url);
     }
   }
 
@@ -152,10 +169,11 @@ export async function searchOwnSite(p, { fetchImpl = fetch } = {}) {
         if (linked && (discoverPages || PDF.test(linked.pathname))) add(href, page.url, labelOf(label));
       }
     }
-    if (hasObfuscatedEmail(page.body)) return null;
-    const best = bestEmailRanked(page.pdf ? pdfText(page.body) : page.body, site);
-    if (best && emailBase(best.email, site) >= 20 && await mxOk(best.email.split("@")[1], { fetchImpl })) {
-      return { email: best.email, source: page.url.href };
+    const markup = page.pdf ? pdfText(page.body) : plainEmailMarkup(page.body);
+    for (const { email } of rankedEmails(markup, site)) {
+      if (emailBase(email, site) >= 20 && await mxOk(email.split("@")[1], { fetchImpl })) {
+        return { email, source: page.url.href };
+      }
     }
     return null;
   }
@@ -163,19 +181,21 @@ export async function searchOwnSite(p, { fetchImpl = fetch } = {}) {
   let found = await inspect(new URL("/", start), true);
   for (const group of [pages, pdfs]) {
     for (const u of group.values()) {
-      if (found || requests >= MAX_PAGES) break;
+      if (found || robotsUnavailable || requests >= MAX_PAGES) break;
       found = await inspect(u);
     }
   }
-  return { ...found, sources };
+  return robotsUnavailable ? { robotsUnavailable, sources } : { ...found, sources };
 }
 
-const ACTIVE_JOB = "(d.state = 'queued' OR (d.state = 'searching' AND d.updated_at < datetime('now', '-30 minutes')))";
+const ACTIVE_JOB = "((d.state = 'queued' AND (d.tries = 0 OR d.updated_at <= datetime(?, '-6 hours'))) " +
+  "OR (d.state = 'searching' AND d.updated_at < datetime(?, '-30 minutes')))";
 const ACTIVE_PROSPECT = "p.c_route = 'deep' AND p.status IN ('checked', 'digested') AND p.domain NOT IN (SELECT value FROM suppression)";
 
-async function finishSearch(env, p, attempt, { email, source, sources }) {
+async function finishSearch(env, p, claim, { email, source, sources, robotsUnavailable }) {
   const db = env.DB;
-  const active = "EXISTS (SELECT 1 FROM deep_search WHERE prospect_id = p.id AND state = 'searching' AND tries = ?)";
+  const active = "EXISTS (SELECT 1 FROM deep_search WHERE prospect_id = p.id AND state = 'searching' AND updated_at = ?)";
+  const retry = robotsUnavailable && claim.tries < 2;
   const statements = [];
   if (email) {
     // fillQueue adopts the latest eligible digested draft. A form draft needs its email footer back.
@@ -183,33 +203,38 @@ async function finishSearch(env, p, attempt, { email, source, sources }) {
       "auto_state = NULL, updated_at = datetime('now') WHERE id = (" +
       "SELECT MAX(id) FROM outreach WHERE prospect_id = ?) AND founder_status = 'drafted' AND contact_email IS NULL " +
       "AND (auto_state IS NULL OR auto_state = 'form') AND EXISTS (SELECT 1 FROM prospects p WHERE p.id = ? AND p.status = 'digested' AND " +
-      ACTIVE_PROSPECT + " AND " + active + ")").bind(email, footerText(env).slice(TEXT_SIGNATURE.length), p.id, p.id, attempt));
+      ACTIVE_PROSPECT + " AND " + active + ")").bind(email, footerText(env).slice(TEXT_SIGNATURE.length), p.id, p.id, claim.updated_at));
     statements.push(db.prepare("UPDATE prospects AS p SET c_email = ?, c_auto = 1, c_email_source = 'site-deep', " +
       "c_route = 'email', c_checked_at = COALESCE(c_checked_at, datetime('now')), updated_at = datetime('now') " +
       "WHERE p.id = ? AND " + ACTIVE_PROSPECT + " AND " + active)
-      .bind(email, p.id, attempt));
-  } else {
-    statements.push(db.prepare("UPDATE prospects AS p SET c_route = 'none', status = 'parked', updated_at = datetime('now') " +
-      "WHERE p.id = ? AND " + ACTIVE_PROSPECT + " AND " + active).bind(p.id, attempt));
+      .bind(email, p.id, claim.updated_at));
+  } else if (!retry) {
+    statements.push(db.prepare("UPDATE outreach SET auto_state = 'parked', updated_at = datetime('now') " +
+      "WHERE id = (SELECT MAX(id) FROM outreach WHERE prospect_id = ?) " +
+      "AND EXISTS (SELECT 1 FROM prospects p WHERE p.id = ? AND p.status = 'digested' AND " + ACTIVE_PROSPECT + " AND " + active + ")")
+      .bind(p.id, p.id, claim.updated_at));
+    statements.push(db.prepare("UPDATE prospects AS p SET c_route = 'none', c_auto = 0, updated_at = datetime('now') " +
+      "WHERE p.id = ? AND " + ACTIVE_PROSPECT + " AND " + active).bind(p.id, claim.updated_at));
   }
-  statements.push(db.prepare("UPDATE deep_search SET state = ?, sources_tried = ?, found_email = ?, found_source = ?, updated_at = datetime('now') " +
-    "WHERE prospect_id = ? AND state = 'searching' AND tries = ?")
-    .bind(email ? "found" : "none", JSON.stringify(sources), email ?? null, source ?? null, p.id, attempt));
+  statements.push(db.prepare("UPDATE deep_search SET state = ?, sources_tried = ?, found_email = ?, found_source = ?, tries = tries + 1 " +
+    "WHERE prospect_id = ? AND state = 'searching' AND updated_at = ?")
+    .bind(retry ? "queued" : email ? "found" : "none", JSON.stringify(sources), email ?? null, source ?? null, p.id, claim.updated_at));
   await db.batch(statements);
 }
 
 export async function runDeepSearch(env, { now = new Date(), fetchImpl = fetch } = {}) {
   const db = env.DB;
   const hold = restaurantHold("restaurants", etParts(now).ymd) ? 1 : 0;
+  const time = sqlTime(now);
   const { results = [] } = await db.prepare("SELECT p.id, p.website, c.final_url FROM deep_search d JOIN prospects p ON p.id = d.prospect_id " +
     "LEFT JOIN checks c ON c.id = (SELECT MAX(id) FROM checks WHERE prospect_id = p.id) WHERE " +
     ACTIVE_JOB + " AND " + ACTIVE_PROSPECT + " AND NOT (p.category = 'restaurants' AND ? = 1) " +
-    "ORDER BY d.updated_at, d.prospect_id LIMIT 3").bind(hold).all();
+    "ORDER BY d.updated_at, d.prospect_id LIMIT 3").bind(time, time, hold).all();
   for (const p of results) {
     try {
-      const claim = await db.prepare("UPDATE deep_search AS d SET state = 'searching', tries = tries + 1, updated_at = datetime('now') " +
-        "WHERE prospect_id = ? AND " + ACTIVE_JOB + " RETURNING tries").bind(p.id).first();
-      if (claim) await finishSearch(env, p, claim.tries, await searchOwnSite(p, { fetchImpl }));
+      const claim = await db.prepare("UPDATE deep_search AS d SET state = 'searching', updated_at = ? " +
+        "WHERE prospect_id = ? AND " + ACTIVE_JOB + " RETURNING tries, updated_at").bind(time, p.id, time, time).first();
+      if (claim) await finishSearch(env, p, claim, await searchOwnSite(p, { fetchImpl }));
     } catch (e) {
       console.error("prospector: deeper contact search failed for " + p.id + ":", e?.message);
     }

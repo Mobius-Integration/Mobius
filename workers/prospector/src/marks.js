@@ -59,7 +59,6 @@ export function statusLabel(status, row = {}) {
     return s;
   }
   if (status === "skipped") return "Skipped";
-  if (status === "parked") return "No contact route found";
   if (status === "suppressed") return "Never contact (on the do-not-contact list)";
   return status;
 }

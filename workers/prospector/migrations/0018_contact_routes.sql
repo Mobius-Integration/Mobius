@@ -1,14 +1,3 @@
--- Extend the status constraint in place so the tables referencing prospects keep their foreign keys.
-DROP INDEX idx_prospects_status_score;
-DROP INDEX idx_prospects_track;
-ALTER TABLE prospects RENAME COLUMN status TO previous_status;
-ALTER TABLE prospects ADD COLUMN status TEXT NOT NULL DEFAULT 'new'
-  CHECK (status IN ('new','checked','unreachable','robots_skip','digested','sent','skipped','suppressed','parked'));
-UPDATE prospects SET status = previous_status;
-ALTER TABLE prospects DROP COLUMN previous_status;
-CREATE INDEX idx_prospects_status_score ON prospects(status, score DESC);
-CREATE INDEX idx_prospects_track ON prospects(track, status, score DESC);
-
 ALTER TABLE prospects ADD COLUMN c_route TEXT;        -- email | form | deep | none
 ALTER TABLE prospects ADD COLUMN c_email_source TEXT; -- site | site-deep | search | directory:<name>
 

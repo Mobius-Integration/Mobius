@@ -11,6 +11,9 @@ const BOARD = /^https:\/\/mobiusintegration\.com\/ops\/b\/\d{9,11}\/[A-Za-z0-9_-
 const UA_SUFFIX = " MobiusProspector/1.0 (+https://mobiusintegration.com)";
 const LOG_DIR = "D:/Mobius/_planning/agents/logs/forms";
 const CONTROLS = "input, textarea, select, button";
+const HEADINGS = "h1, h2, h3, h4, h5, h6";
+const TEXT_BLOCKS = "label, p";
+const MEDICAL = /\b(?:medical|dental|dentist|clinic|hospital|healthcare|physician|orthodontics|chiropractic)\b/i;
 const fieldName = (field) => reportableFieldName(field.name) ? field.name : "field " + (field.index + 1);
 const report = (state, reason = null, fields = []) => ({ state, reason, fields });
 const safeUrl = (value, site, base) => {
@@ -36,8 +39,26 @@ function inspect(html, pageText, forms) {
 }
 
 export function fixtureVerdict(html) {
-  const forms = (html.match(/<form\b[\s\S]*?<\/form\s*>/gi) || []).map((form) => ({ html: form }));
-  const result = inspect(html, visibleText(html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")), forms);
+  const markup = html.replace(/<(script|style|template|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->/gi, "");
+  const pageText = visibleText(markup);
+  const title = visibleText(markup.match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i)?.[1]);
+  const siteContext = MEDICAL.test(pageText) ? "medical" : "";
+  const forms = [], blocks = [];
+  let heading = "";
+  for (const [element, tag] of markup.matchAll(/<(form|h[1-6]|label|p)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi)) {
+    if (tag.toLowerCase() === "form") {
+      forms.push({ html: element, context: [title, heading, ...blocks, siteContext].join(" ") });
+    } else if (/^h/i.test(tag)) {
+      heading = visibleText(element);
+    } else {
+      const text = visibleText(element);
+      if (text) {
+        blocks.push(text);
+        if (blocks.length > 2) blocks.shift();
+      }
+    }
+  }
+  const result = inspect(html, pageText, forms);
   return result.state ? result : report("dry_run", null, result.fills.map(fieldName));
 }
 
@@ -55,7 +76,7 @@ export function loadChrome() {
 }
 
 async function snapshot(page) {
-  const main = await page.evaluate((selectors) => {
+  const main = await page.evaluate(({ selectors, headings, textBlocks, medical }) => {
     function visible(el) {
       if (el.closest("[hidden], [inert], [aria-hidden=true], template") ||
           !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
@@ -64,9 +85,12 @@ async function snapshot(page) {
         !["1px", "rect(0px, 0px, 0px, 0px)"].includes(getComputedStyle(el).clip);
     }
 
-    const headings = [...document.querySelectorAll("h1, h2")].filter(visible).map((el) => el.innerText);
     const text = document.body?.innerText || "";
-    const siteContext = /\b(?:medical|dental|dentist|clinic|hospital|healthcare|physician|orthodontics|chiropractic)\b/i.test(text) ? "medical" : "";
+    const siteContext = new RegExp(medical, "i").test(text) ? "medical" : "";
+    const outsideForms = (selector) => [...document.querySelectorAll(selector)].filter((el) =>
+      visible(el) && !el.closest("form") && el.innerText.trim());
+    const headingNodes = outsideForms(headings);
+    const blockNodes = outsideForms(textBlocks);
     return {
       html: document.documentElement.outerHTML,
       text,
@@ -83,11 +107,14 @@ async function snapshot(page) {
           const labels = Array.from(field.labels || [], (label) => label.textContent);
           if (labelled.length || labels.length) copies[i].setAttribute("aria-label", [...labelled, ...labels, field.getAttribute("aria-label")].filter(Boolean).join(" "));
         });
-        return { index, html: duplicate.outerHTML, context: [document.title, ...headings, siteContext].join(" "),
+        const precedes = (el) => !el.contains(form) && Boolean(el.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING);
+        const heading = headingNodes.findLast(precedes)?.innerText;
+        const blocks = blockNodes.filter(precedes).slice(-2).map((el) => el.innerText);
+        return { index, html: duplicate.outerHTML, context: [document.title, heading, ...blocks, siteContext].join(" "),
           external: Array.from(form.elements).some((field) => !form.contains(field)) };
       }).filter(Boolean),
     };
-  }, CONTROLS);
+  }, { selectors: CONTROLS, headings: HEADINGS, textBlocks: TEXT_BLOCKS, medical: MEDICAL.source });
   const childFrames = page.frames().filter((frame) => frame !== page.mainFrame());
   const embedded = await Promise.all(childFrames.map((frame) => frame.evaluate(() => ({
     html: document.documentElement.outerHTML,
@@ -238,43 +265,42 @@ async function prepareBrowser(browser, job) {
 const confirmation = /\b(?:thank you|thanks) (?:for (?:contacting|reaching out|your (?:message|inquiry|submission))|we (?:received|have received|got))|\b(?:message|inquiry|form) (?:was |has been )?(?:sent|submitted|received)\b|(?:^|[.!?]\s+)(?:thank you|thanks)(?=[.!]|$)/im;
 const formError = /\b(?:something went wrong|submission failed|there (?:was|is) an error|unable to send|could not send|please (?:try again|correct the following))\b/i;
 
-async function submitOnce(page, submit, flow, before, startUrl, fields) {
+export async function submitOnce(page, submit, flow, before, startUrl, fields) {
   flow.phase = "submit";
-  const deadline = Date.now() + 15_000;
-  let clickError = false, sent = false;
-  try { await submit.click({ timeout: 3500 }); }
-  catch { clickError = true; }
-  while (Date.now() < deadline) {
-    if (flow.bot) {
-      flow.phase = "fill";
-      return report("blocked_captcha", flow.bot, fields);
+  const unconfirmed = (reason = "confirmation unavailable") => report("unconfirmed", reason, fields);
+  try {
+    const deadline = Date.now() + 15_000;
+    const initial = new URL(startUrl);
+    let sent = false;
+    await submit.click({ timeout: 3500 });
+    while (Date.now() < deadline && !flow.bot && !flow.responseError) {
+      if (flow.redirect) {
+        const target = flow.redirect;
+        flow.redirect = null;
+        const response = await page.goto(target, { waitUntil: "domcontentloaded", timeout: Math.max(1, deadline - Date.now()) });
+        if (response?.ok() && !flow.redirect) sent = true;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || flow.bot || flow.responseError) break;
+      const state = await Promise.race([snapshot(page).catch(() => null), delay(remaining, null, { ref: false })]);
+      flow.bot ||= state && botCheck(state.html);
+      if (state) {
+        const current = safeUrl(page.url(), hostOf(startUrl));
+        const navigated = current && (current.pathname + current.search !== initial.pathname + initial.search);
+        if (navigated || (confirmation.test(state.text) && !confirmation.test(before.text))) sent = true;
+        if ((state.invalid && !before.invalid) || (formError.test(state.text) && !formError.test(before.text))) flow.responseError = true;
+      }
+      if (!flow.bot && !flow.responseError) await delay(Math.max(0, Math.min(300, deadline - Date.now())));
     }
-    if (flow.redirect) {
-      const target = flow.redirect;
-      flow.redirect = null;
-      const response = await page.goto(target, { waitUntil: "domcontentloaded", timeout: Math.max(1, deadline - Date.now()) }).catch(() => null);
-      if (response?.ok() && !flow.redirect) sent = true;
-    }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    const state = await Promise.race([snapshot(page).catch(() => null), delay(remaining, null, { ref: false })]);
-    const bot = flow.bot || (state && botCheck(state.html));
-    if (bot) {
-      flow.phase = "fill";
-      return report("blocked_captcha", bot, fields);
-    }
-    if (state) {
-      const current = safeUrl(page.url(), hostOf(startUrl));
-      const navigated = current && (current.pathname + current.search !== new URL(startUrl).pathname + new URL(startUrl).search);
-      if (navigated || (confirmation.test(state.text) && !confirmation.test(before.text))) sent = true;
-      if ((state.invalid && !before.invalid) || (formError.test(state.text) && !formError.test(before.text))) flow.responseError = true;
-    }
-    await delay(Math.max(0, Math.min(300, deadline - Date.now())));
+    if (flow.bot) return unconfirmed(flow.bot);
+    if (flow.responseError) return unconfirmed();
+    return report(sent ? "submitted" : "unconfirmed", null, fields);
+  } catch {
+    // Even a click timeout can happen after the browser has dispatched the submission.
+    return unconfirmed();
+  } finally {
+    flow.phase = "fill";
   }
-  flow.phase = "fill";
-  if (flow.bot) return report("blocked_captcha", flow.bot, fields);
-  if (flow.responseError || (clickError && !flow.usedPost && !sent)) return report("failed", "form error", fields);
-  return report(sent ? "submitted" : "unconfirmed", null, fields);
 }
 
 export async function runFormJob(browser, job, { authorize, logDir = LOG_DIR } = {}) {
@@ -320,7 +346,7 @@ export async function runFormJob(browser, job, { authorize, logDir = LOG_DIR } =
     const sender = job.sender || {};
     const split = (sender.name || "").split(" ");
     const values = { ...sender, firstName: split[0], lastName: split.slice(1).join(" "),
-      subject: job.subject, message: job.message, contactConsent: true };
+      subject: job.subject, message: job.message };
     if (fills.some((field) => field.key !== "generalTopic" && !values[field.key])) return report("blocked_fields", "missing sender fields");
     const handles = await formLocator.locator(CONTROLS).elementHandles();
     for (const field of fills) {
@@ -332,8 +358,7 @@ export async function runFormJob(browser, job, { authorize, logDir = LOG_DIR } =
       const handle = handles[field.index];
       if (check.form.index !== form.index || candidate?.key !== field.key || candidate?.name !== field.name || candidate.optionIndex !== field.optionIndex ||
           !handle || !await handle.isVisible() || !await handle.isEnabled()) return report("blocked_fields", "form changed", fields);
-      if (field.key === "contactConsent") await handle.check();
-      else if (field.key === "generalTopic") await handle.selectOption({ index: field.optionIndex });
+      if (field.key === "generalTopic") await handle.selectOption({ index: field.optionIndex });
       else await handle.fill(values[field.key]);
       fields.push(fieldName(field));
     }
@@ -341,8 +366,7 @@ export async function runFormJob(browser, job, { authorize, logDir = LOG_DIR } =
     if (flow.bot) return report("blocked_captcha", flow.bot, fields);
     const finalCheck = inspect(after.html, after.text, after.forms);
     if (finalCheck.state) return { ...finalCheck, fields };
-    const withoutCheckboxState = (html) => html.replace(/(<input\b[^>]*?) checked=""/gi, "$1");
-    if (finalCheck.form.index !== form.index || withoutCheckboxState(finalCheck.form.html) !== withoutCheckboxState(form.html)) {
+    if (finalCheck.form.index !== form.index || finalCheck.form.html !== form.html) {
       return report("blocked_fields", "form changed", fields);
     }
     const expectations = fills.map((f) => ({ index: f.index, key: f.key, option: f.optionIndex, value: values[f.key] }));
@@ -351,7 +375,6 @@ export async function runFormJob(browser, job, { authorize, logDir = LOG_DIR } =
       return Array.from(el.elements).every((field) => !field.willValidate || field.validity.valid) &&
         expectations.every(({ index, key, option, value }) => {
           const field = fields[index];
-          if (key === "contactConsent") return field?.checked === true;
           if (key === "generalTopic") return field?.selectedIndex === option;
           return field?.value === value;
         });
