@@ -141,7 +141,7 @@ test("idea drafts use the existing call and question wording and skip known book
   assert.doesNotMatch(question, /within one business day/);
   assert.match(composeDraft({ ...opts, intent: "question" }), /Good question\. I'd rather give you a proper answer/);
   const withPackages = (ids) => composeDraft({ ...opts, intent: "yes", ideas: good.ideas.map((idea, i) => ({ ...idea, package_id: ids[i] })) });
-  assert.match(withPackages(["tuneup", "launch", "partner"]), /from \$497 \(idea 1\).*\n.*from \$1,497 \(idea 2\).*\n.*\$297 a month, month to month \(idea 3\)/);
+  assert.match(withPackages(["tuneup", "launch", "partner"]), /Tune-Up: from \$497 for a fix plan, or from \$997 done for you \(idea 1\).*\n.*from \$1,497 \(idea 2\).*\n.*\$297 a month, month to month \(idea 3\)/);
   assert.match(withPackages(["partner-plus", "sprint", "sprint"]), /\$597 a month, month to month \(idea 1\)/);
 });
 
@@ -267,6 +267,47 @@ test("hidden elements end at their own close or implicit end so the next visible
   assert.equal((await contextFor("<div hidden><div>Booksy</div>Fresha</div><p>Color</p>")).homepage, "Color");
 });
 
+test("ideas validator rejects claims about who we serve and any health advice", () => {
+  for (const what of [
+    "We serve hundreds of Tampa Bay businesses with this same workflow for booking color.",
+    "We've helped many local salons send a prep note before each color appointment.",
+    "We work with other salons that send a prep note before every color booking.",
+    "Salons like yours already use this to send prep notes before each color appointment.",
+    "You can join dozens of Tampa Bay businesses sending prep notes before appointments.",
+    "Other local studios already use this to send a reminder before each class.",
+    "You can remind students before class to bring water and stay hydrated the whole time.",
+    "You can send new members a simple diet plan after their first class with you.",
+  ]) assert.equal(ideasOk(body(what), ctx), null, what);
+  assert.ok(ideasOk(body("You can send a friendly prep note when someone books color, so they know what to expect."), ctx));
+});
+
+test("ideas context treats body as the end of an unclosed head and ignores commented-out widgets", async () => {
+  const site = { ...ctx, website: "https://salon.example.test" };
+  const contextFor = (html) => buildIdeasContext(site, {
+    fetchImpl: async (url) => url.endsWith("/robots.txt")
+      ? new Response(null, { status: 404 }) : new Response(html, { headers: { "Content-Type": "text/html" } }),
+  });
+  const open = await contextFor("<html><head><title>Salon</title><body><p>Book through Vagaro</p></body></html>");
+  assert.equal(open.homepage, "Book through Vagaro");
+  assert.deepEqual(open.tools, ["Vagaro"]);
+  const retired = await contextFor('<!-- <iframe src="https://www.vagaro.com/salonallure"></iframe> --><p>Call us to book</p>');
+  assert.deepEqual(retired.tools, []);
+  assert.equal(retired.hasBookingTool, false);
+  const live = await contextFor('<!-- old --><iframe src="https://www.vagaro.com/salonallure"></iframe><p>Call us to book</p>');
+  assert.deepEqual(live.tools, ["Vagaro"]);
+  assert.equal(live.hasBookingTool, true);
+});
+
+test("ideas prompt asks for back-office variety, sentence case, no health advice and honest assistants", () => {
+  const prompt = ideasPrompt({ name: "Salon Allure", tools: [], reply: "Yes" });
+  assert.match(prompt, /At most one idea may build on the first email's idea/);
+  assert.match(prompt, /At least one idea must be back-office work/);
+  assert.match(prompt, /Tech Partner monthly plan/);
+  assert.match(prompt, /sentence case/);
+  assert.match(prompt, /Never give health, diet, exercise, or hydration advice/);
+  assert.match(prompt, /Only call something an assistant or AI assistant/);
+});
+
 // An in-memory SQL fake exercises binding and transactions without a D1 connection.
 function setup(t, { pc = true, ai = good } = {}) {
   const sql = new DatabaseSync(":memory:");
@@ -334,6 +375,16 @@ function setup(t, { pc = true, ai = good } = {}) {
     state: () => sql.prepare("SELECT state, note, attempts FROM replies WHERE id = 1").get(),
   };
 }
+
+test("busywork queues at most two new Codex turns per run, apart from the draft limit", async (t) => {
+  const f = setup(t);
+  for (const id of [1, 2, 3, 4]) f.reply(id);
+  assert.equal(await f.tick(2), 0);
+  assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM studio_turns WHERE kind = 'ideas'").get().n, 2);
+  assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM replies WHERE state = 'new'").get().n, 4);
+  assert.equal(await f.tick(2), 0);
+  assert.equal(f.sql.prepare("SELECT COUNT(*) AS n FROM studio_turns WHERE kind = 'ideas'").get().n, 4);
+});
 
 test("busywork queues one Codex turn and leaves the reply new without counting against the limit", async (t) => {
   const f = setup(t);

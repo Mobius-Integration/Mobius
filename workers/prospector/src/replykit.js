@@ -118,6 +118,7 @@ const PARTNER_TERMS = {
   other: "Here's how it works: once a business you introduce signs up for a monthly plan and has paid its second month, I send you a flat $297 thank-you.",
 };
 const IDEAS_INTENTS = new Set(["yes", "other", "call", "question"]);
+const IDEAS_QUEUE_LIMIT = 2;
 const BUSYWORK_CALL = "Thanks, happy to talk. What day and time work for you this week? Ten minutes is plenty to start.";
 
 function ideasPrices(ideas) {
@@ -131,6 +132,7 @@ function ideasPrices(ideas) {
     let price = p.price.replace(/^From /, "from ");
     if (id === "sprint") price += " " + p.priceNote + ", " + p.timeline.toLowerCase().replace(/\.$/, "");
     if (p.priceNote === "per month") price += " a month, month to month";
+    if (id === "tuneup") price = "from " + p.priceNote.replace(/^(\$[\d,]+) fix plan/, "$1 for a fix plan");
     if (id === "custom") price = "a " + p.priceNote.replace("price", "quote");
     return "- " + p.name + ": " + price + " (idea " + numbers.join(" and ") + ")";
   }).join("\n");
@@ -283,7 +285,7 @@ export async function processReplies(env, st, now = new Date(), deps = {}, limit
     await notifyPlain(env, r, "I started a draft answer but didn't finish it.");
   }
   const cutoff = sqlTime(new Date(now.getTime() - IDEAS_WAIT_MINUTES * 60000));
-  let after = 0, attempted = 0;
+  let after = 0, attempted = 0, queued = 0;
   let drafted = 0;
   while (attempted < limit) {
     const { results } = await db.prepare(`${REPLY_SQL} WHERE r.state = 'new' AND r.id > ? ORDER BY r.id LIMIT ?`)
@@ -302,6 +304,9 @@ export async function processReplies(env, st, now = new Date(), deps = {}, limit
         if (!job) {
           const { pcAlive } = await import("./studio-turns.js");
           if (await pcAlive(env)) {
+            // Queuing crawls the prospect's site, so cap new jobs per run apart from the draft limit; the rest wait for the next run.
+            if (queued >= IDEAS_QUEUE_LIMIT) continue;
+            queued++;
             await queueIdeas(env, r, input, deps);
             continue;
           }
