@@ -302,7 +302,9 @@ test("ideas prompt fixes the three-idea shape, the package guide and the rules",
   const prompt = ideasPrompt({ name: "Salon Allure", tools: [], reply: "Yes" });
   assert.match(prompt, /Idea one: a customer-facing win that runs itself.*Package: sprint\./);
   assert.match(prompt, /Idea two: a behind-the-scenes win.*Package: custom/);
-  assert.match(prompt, /Idea three: a different win of either kind/);
+  assert.match(prompt, /Idea three: a different win of either kind built around something specific named in their site text or the first email/);
+  assert.match(prompt, /idea three must not be another win-back/);
+  assert.match(prompt, /a signed waiver or payment landing on the right booking.*sign-up details going straight into their email list.*staff schedules built from the bookings/);
   assert.match(prompt, /launch only when the information says they have no working website/);
   assert.match(prompt, /A plain contact or registration form is never an idea on its own/);
   assert.match(prompt, /Worked example, for a plumbing company/);  assert.match(prompt, /sentence case/);
