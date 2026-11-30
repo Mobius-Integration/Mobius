@@ -298,12 +298,14 @@ test("ideas context treats body as the end of an unclosed head and ignores comme
   assert.equal(live.hasBookingTool, true);
 });
 
-test("ideas prompt asks for back-office variety, sentence case, no health advice and honest assistants", () => {
+test("ideas prompt fixes the three-idea shape, the package guide and the rules", () => {
   const prompt = ideasPrompt({ name: "Salon Allure", tools: [], reply: "Yes" });
-  assert.match(prompt, /At most one idea may build on the first email's idea/);
-  assert.match(prompt, /At least one idea must be back-office work/);
-  assert.match(prompt, /Tech Partner monthly plan/);
-  assert.match(prompt, /sentence case/);
+  assert.match(prompt, /Idea one: a customer-facing win that runs itself.*Package: sprint\./);
+  assert.match(prompt, /Idea two: a behind-the-scenes win.*Package: custom/);
+  assert.match(prompt, /Idea three: a different win of either kind/);
+  assert.match(prompt, /launch only when the information says they have no working website/);
+  assert.match(prompt, /A plain contact or registration form is never an idea on its own/);
+  assert.match(prompt, /Worked example, for a plumbing company/);  assert.match(prompt, /sentence case/);
   assert.match(prompt, /Never give health, diet, exercise, or hydration advice/);
   assert.match(prompt, /Only call something an assistant or AI assistant/);
 });
