@@ -21,6 +21,7 @@ import { buildDigest, recordDigest, countReady, esc } from "./digest.js";
 import { outboxTick, fillQueue, autoState, dailyPlanEmail } from "./outbox.js";
 import { routeContacts } from "./routes.js";
 import { runDeepSearch } from "./deep-search.js";
+import { postFormDryRunSummary } from "./forms.js";
 import { readRawMessage, extractPlainText, parseCommands, decodeMimeHeader, addressesIn } from "./commands.js";
 import { handleOps } from "./board.js";
 import { markProspect, matchSentCopy } from "./marks.js";
@@ -76,6 +77,8 @@ export default {
             try { await logRun(env.DB, "outbox", false, { error: e && e.message }); } catch {}
           }
           const now = new Date(controller.scheduledTime ?? Date.now());
+          try { await postFormDryRunSummary(env, now); }
+          catch (e) { console.error("prospector: form dry-run summary failed:", e?.message); }
           // Preserve manual drafting while auto-send is paused or disconnected.
           if ((await autoState(env)).running) {
             try { await routeContacts(env, { now }); }

@@ -1,0 +1,8 @@
+{
+  "name": "prospector-form-pc",
+  "private": true,
+  "description": "PC-only Chrome driver for form-pc.mjs.",
+  "dependencies": {
+    "playwright-core": "1.56.1"
+  }
+}

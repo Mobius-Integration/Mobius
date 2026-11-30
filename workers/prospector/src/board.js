@@ -29,7 +29,7 @@ import { setupDiscord, discordApi, discordSend, saveBotKey } from "./discord.js"
 import { etParts, etToUtc, addDays, sqlTime } from "./outbox-rules.js";
 import { heatmapOptions, heatmapPaths, isHeatmapPath, loadHeatmap, renderHeatmap } from "./heatmap.js";
 
-const ROUTE = /^\/ops\/b\/(\d{9,11})\/([A-Za-z0-9_-]{43})(?:\/(studio\/(?:next|done|fail)|builder\/(?:next|update)|office\/(?:cleanup|run)|mark|more|auto|discord|say|tasks|task|writeup|brandkit|texture|kit|heatmap(?:\.json)?)(?:\/([A-Za-z0-9_-]{1,80}))?)?\/?$/;
+const ROUTE = /^\/ops\/b\/(\d{9,11})\/([A-Za-z0-9_-]{43})(?:\/(studio\/(?:next|done|fail)|builder\/(?:next|update)|forms(?:\/(?:claim|report|authorize))?|office\/(?:cleanup|run)|mark|more|auto|discord|say|tasks|task|writeup|brandkit|texture|kit|heatmap(?:\.json)?)(?:\/([A-Za-z0-9_-]{1,80}))?)?\/?$/;
 const num = (v, dflt, min, max) => Math.min(max, Math.max(min, Number.isFinite(parseInt(v, 10)) ? parseInt(v, 10) : dflt));
 const isGet = (request) => request.method === "GET" || request.method === "HEAD";
 // The page's own script sends JSON. A form on another site can't (that would need a CORS preflight,
@@ -97,6 +97,26 @@ export async function handleOps(request, env) {
     let body; try { body=await request.json(); } catch { return json(400,{ok:false,error:"Bad request."}); }
     try { const ok=await updateBuilderTask(env,body); return json(ok?200:400,{ok}); }
     catch { return json(502,{ok:false,error:"Couldn't save builder update."}); }
+  }
+
+  if (sub === "forms" || sub?.startsWith("forms/")) {
+    if (m[4]) return notFound();
+    if (request.method !== "POST" || !isJson(request)) return json(405, { ok: false, error: "Use a JSON POST." });
+    if (sub === "forms") {
+      const action = (await request.json().catch(() => null))?.action;
+      if (action !== "pause" && action !== "resume") return json(400, { ok: false, error: "Bad request." });
+      await metaSet(env.DB, "forms_paused", action === "pause" ? "1" : null);
+      return json(200, { ok: true });
+    }
+    const { authorizeForm, claimForm, formAgentAuthorized, reportForm } = await import("./forms.js");
+    if (!await formAgentAuthorized(request, env.DB)) return json(404, { ok: false, error: "Not found." });
+    if (sub === "forms/claim") {
+      const fresh = Number(m[1]) * 1000 - Date.now() < 15 * 86400 * 1000 ? await boardUrl(env) : null;
+      return json(200, { job: await claimForm(env), fresh });
+    }
+    const body = await request.json().catch(() => null);
+    const ok = !!body && await (sub === "forms/authorize" ? authorizeForm(env, body) : reportForm(env, body));
+    return json(ok ? 200 : 409, { ok });
   }
 
   if (sub === "office/run") {
@@ -334,6 +354,7 @@ async function loadBoard(env) {
         WHERE o.founder_status = 'sent' AND o.id = (SELECT MAX(id) FROM outreach WHERE prospect_id = p.id)`,
     ),
     db.prepare(`SELECT
+      (SELECT value FROM meta WHERE key = 'forms_paused') AS forms_paused,
       (SELECT COUNT(*) FROM form_jobs WHERE state = 'queued') AS forms_queued,
       (SELECT COUNT(*) FROM form_jobs WHERE state IN ('submitted','unconfirmed')) AS forms_sent,
       (SELECT COUNT(*) FROM deep_search WHERE state IN ('queued','searching')) AS deep_waiting,
@@ -509,7 +530,7 @@ ${issues.length ? `<ul class="findings">${issues.map((i) => `<li>${esc(i)}</li>`
 <div class="row when-ready"><a class="btn primary" href="${esc(write.href)}"${write.newTab ? ' target="_blank" rel="noopener noreferrer"' : ""}>Write in Gmail</a><a class="btn" href="${esc(links.mailto)}">Other mail app</a></div>
 <div class="row when-ready"><button type="button" class="btn" data-act="sent">Sent ✓</button><button type="button" class="btn" data-act="skip">Skip</button><button type="button" class="btn danger" data-act="never">Never contact</button></div>
 <div class="row when-auto"><button type="button" class="btn" data-act="cancel">Cancel this send</button><button type="button" class="btn danger" data-act="never">Never contact</button></div>
-<div class="row when-sent"><button type="button" class="btn" data-act="replied">They replied</button><button type="button" class="btn" data-act="unreplied">Not a reply</button><button type="button" class="btn" data-act="nofollow">Stop follow-ups</button><button type="button" class="btn" data-act="follow">Resume follow-ups</button><button type="button" class="btn danger" data-act="never">Never contact</button><button type="button" class="btn" data-act="undo">Undo</button></div>
+<div class="row when-sent"><button type="button" class="btn" data-act="replied">They replied</button><button type="button" class="btn" data-act="unreplied">Not a reply</button>${r.sent_via === "form" ? "" : '<button type="button" class="btn" data-act="nofollow">Stop follow-ups</button><button type="button" class="btn" data-act="follow">Resume follow-ups</button>'}<button type="button" class="btn danger" data-act="never">Never contact</button><button type="button" class="btn" data-act="undo">Undo</button></div>
 <div class="row when-closed"><button type="button" class="btn" data-act="undo">Undo</button></div>
 <p class="state">${esc(statusLabel(r.status, r))}</p>
 ${r.sent_at ? `<p class="meta">Clicked ${Number(r.click_count || 0)} ${Number(r.click_count) === 1 ? "time" : "times"}${r.clicked_at ? ` · last ${esc(whenLabel(r.clicked_at))}` : ""}</p>` : ""}
@@ -563,10 +584,11 @@ ${angles.length ? table("By outreach angle", angles, "Angle") : ""}
 <p class="muted">Small numbers swing a lot: wait for about 40 emails in a row before trusting a difference.</p></section>`;
 }
 
-function autoPanel(s) {
+function autoPanel(s, formsPaused, id) {
+  const formsButton = `<button type="button" class="btn" data-forms-act="${formsPaused ? "resume" : "pause"}">${formsPaused ? "Resume" : "Pause"} forms</button>`;
   if (!s.connected) {
-    return `<section class="panel" aria-labelledby="h-auto"><h2 id="h-auto">Auto-send <span class="pill off">Not connected yet</span></h2>
-<p class="muted">Everything is built: the queue, the follow-ups, the safety checks. One approval in your Google account connects your mailbox, and then emails go out on their own. Until then this board works the way it always has.</p></section>`;
+    return `<section class="panel" aria-labelledby="${id}"><h2 id="${id}">Auto-send <span class="pill off">Not connected yet</span></h2>
+<p class="muted">Everything is built: the queue, the follow-ups, the safety checks. One approval in your Google account connects your mailbox, and then emails go out on their own. Until then this board works the way it always has.</p><div class="row">${formsButton}</div></section>`;
   }
   const day = new Date(`${s.ymd}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric", timeZone: "UTC" });
   const bits = [
@@ -575,12 +597,12 @@ function autoPanel(s) {
     `<strong>${s.followUps}</strong> ${s.followUps === 1 ? "follow-up" : "follow-ups"} waiting`,
   ];
   if (s.held) bits.push(`<strong>${s.held}</strong> held for you`);
-  return `<section class="panel" aria-labelledby="h-auto"><h2 id="h-auto">Auto-send <span class="pill ${s.paused ? "off" : "on"}">${s.paused ? "Paused" : "On"}</span></h2>
+  return `<section class="panel" aria-labelledby="${id}"><h2 id="${id}">Auto-send <span class="pill ${s.paused ? "off" : "on"}">${s.paused ? "Paused" : "On"}</span></h2>
 <p class="stats">${bits.join(" · ")}</p>
 ${s.paused && s.reason ? `<p class="note">${esc(s.reason)}</p>` : ""}
 <div class="row">${s.paused
     ? `<button type="button" class="btn primary" data-auto-act="resume">Resume auto-send</button>`
-    : `<button type="button" class="btn" data-auto-act="pause">Pause auto-send</button><button type="button" class="btn" data-auto-act="fill">Top up the queue</button>`}</div>
+    : `<button type="button" class="btn" data-auto-act="pause">Pause auto-send</button><button type="button" class="btn" data-auto-act="fill">Top up the queue</button>`}${formsButton}</div>
 <p class="muted">Weekdays 9:30 AM to 3:30 PM Eastern, from your mario@ mailbox. Today's limit is ${s.cap} (it rises slowly while the mailbox builds a sending history).</p></section>`;
 }
 
@@ -610,12 +632,12 @@ ${env.DISCORD_APP_ID && env.DISCORD_PUBLIC_KEY ? `<div class="row"><label for="d
 <nav class="tabs" role="tablist" aria-label="Board sections">
 ${[["today","Today",0], ["need-you","Need you",needYou.length], ["replies","Replies",replyCount], ["outreach","Outreach",0], ["prospects","Prospects",0], ["results","Results",0], ["site-traffic","Site traffic",0], ["how","How it works",0]].map(([id,label,count]) => `<button class="tab" id="tab-${id}" role="tab" aria-selected="false" aria-controls="panel-${id}" tabindex="-1" data-tab="${id}">${label}${count ? ` <span class="tab-count">${count}</span>` : ""}</button>`).join("")}
 </nav>
-<div class="tab-panel" id="panel-today" role="tabpanel" aria-labelledby="tab-today">${autoPanel(sum)}
+<div class="tab-panel" id="panel-today" role="tabpanel" aria-labelledby="tab-today">${autoPanel(sum, contacts.forms_paused === "1", "h-auto")}
 <p class="muted">Forms: ${contacts.forms_queued || 0} queued, ${contacts.forms_sent || 0} sent · Deeper search: ${contacts.deep_waiting || 0} waiting, ${contacts.deep_found || 0} found, ${contacts.deep_none || 0} no route</p>
 ${queued.length ? `<section aria-labelledby="h-queued"><h2 id="h-queued">Sending automatically</h2><p class="muted">These go out by themselves at the time shown, after a fresh look at their site. Tap Cancel this send to take one back.</p>${queued.map((r) => card(r, env, platform, ctx)).join("\n")}</section>` : `<p class="empty">Nothing is scheduled to send right now.</p>`}</div>
 <div class="tab-panel" id="panel-need-you" role="tabpanel" aria-labelledby="tab-need-you"><section aria-labelledby="h-ready"><h2 id="h-ready">Need you</h2>${needYou.length ? needYou.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">No emails are held for review.</p>`}</section></div>
 <div class="tab-panel" id="panel-replies" role="tabpanel" aria-labelledby="tab-replies">${repliedDone.length ? `<section aria-labelledby="h-replies"><h2 id="h-replies">Replies and write-ups</h2>${repliedDone.map((r) => card(r, env, platform, ctx)).join("\n")}</section>` : `<p class="empty">No recent replies or write-ups.</p>`}</div>
-<div class="tab-panel" id="panel-outreach" role="tabpanel" aria-labelledby="tab-outreach">${autoPanel(sum)}<section aria-labelledby="h-outreach"><h2 id="h-outreach">Outreach and follow-ups</h2>${outreachDone.length ? outreachDone.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">No completed outreach in the last 30 days.</p>`}</section></div>
+<div class="tab-panel" id="panel-outreach" role="tabpanel" aria-labelledby="tab-outreach">${autoPanel(sum, contacts.forms_paused === "1", "h-auto-outreach")}<section aria-labelledby="h-outreach"><h2 id="h-outreach">Outreach and follow-ups</h2>${outreachDone.length ? outreachDone.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">No completed outreach in the last 30 days.</p>`}</section></div>
 <div class="tab-panel" id="panel-prospects" role="tabpanel" aria-labelledby="tab-prospects"><section aria-labelledby="h-prospects"><h2 id="h-prospects">Prospects and partners</h2>${prospects.length ? prospects.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">No prospects are ready. Use Get ${size} more to look for checked businesses.</p>`}</section></div>
 <div class="tab-panel" id="panel-results" role="tabpanel" aria-labelledby="tab-results">${resultsPanel(results) || `<p class="empty">Results will appear after emails are sent.</p>`}</div>
 <div class="tab-panel" id="panel-site-traffic" role="tabpanel" aria-labelledby="tab-site-traffic">${renderSiteTraffic(traffic, window, base)}</div>
@@ -956,11 +978,12 @@ const SCRIPT = `
     });
   }
   function autoAct(b) {
-    var action = b.getAttribute("data-auto-act");
+    var formsAction = b.getAttribute("data-forms-act");
+    var action = formsAction || b.getAttribute("data-auto-act");
     var label = b.textContent;
     b.disabled = true;
     if (action === "fill") b.textContent = "Working, up to a minute...";
-    post("/auto", { action: action }).then(function (d) {
+    post(formsAction ? "/forms" : "/auto", { action: action }).then(function (d) {
       if (d.httpOk && d.ok && !(action === "fill" && !d.queued)) { location.reload(); return; }
       say(d.message || d.error || "That didn't work. Try again in a minute.");
       b.disabled = false; b.textContent = label;
@@ -1003,7 +1026,7 @@ const SCRIPT = `
   document.addEventListener("click", function (e) {
     var t = e.target instanceof Element ? e.target : null;
     if (!t) return;
-    var ab = t.closest("[data-auto-act]");
+    var ab = t.closest("[data-auto-act], [data-forms-act]");
     if (ab) { autoAct(ab); return; }
     var wb = t.closest("[data-writeup]");
     if (wb) { makeWriteup(wb); return; }

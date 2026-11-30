@@ -339,6 +339,19 @@ function poll_(req) {
   for (var i = 0; i < watch.length; i += 12) {
     threads = threads.concat(GmailApp.search('from:(' + watch.slice(i, i + 12).join(' OR ') + ') newer_than:30d', 0, 30));
   }
+  var watchForms = Array.isArray(req.watchForms) ? req.watchForms.slice(0, 150) : [];
+  var domains = [], codes = [];
+  watchForms.forEach(function (form) {
+    if (!form) return;
+    if (/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/.test(form.domain || '')) domains.push(form.domain);
+    if (/^[a-z2-9]{6}$/.test(form.code || '')) codes.push('"mobiusintegration.com/r/' + form.code + '"');
+  });
+  for (var j = 0; j < domains.length; j += 12) {
+    threads = threads.concat(GmailApp.search('from:(' + domains.slice(j, j + 12).join(' OR ') + ') newer_than:30d', 0, 30));
+  }
+  for (var k = 0; k < codes.length; k += 12) {
+    threads = threads.concat(GmailApp.search('{' + codes.slice(k, k + 12).join(' ') + '} newer_than:30d', 0, 30));
+  }
   threads.forEach(function (th) {
     if (th.getLastMessageDate().getTime() <= since) return;
     th.getMessages().forEach(function (m) {
@@ -347,7 +360,10 @@ function poll_(req) {
       var from = addr_(m.getFrom());
       if (from === me || isBounceSender_(from)) return;
       seen[id] = true;
-      events.push({ type: 'reply', id: id, thread_id: th.getId(), from: from, from_name: name_(m.getFrom()), subject: m.getSubject(), date: m.getDate().toISOString(), text: stripQuoted_(m.getPlainBody()).slice(0, 600), auto: isAuto_(m) });
+      var body = m.getPlainBody();
+      var links = Array.from(new Set((body.match(/(?:^|[\s<("'\[])(?:https?:\/\/)?mobiusintegration\.com\/r\/[a-z2-9]{6}\b/gi) || [])
+        .map(function (url) { return url.slice(-6).toLowerCase(); })));
+      events.push({ type: 'reply', id: id, thread_id: th.getId(), from: from, from_name: name_(m.getFrom()), subject: m.getSubject(), date: m.getDate().toISOString(), text: stripQuoted_(body).slice(0, 600), auto: isAuto_(m), form_code: links.length === 1 ? links[0] : null });
     });
   });
   GmailApp.search('from:(mailer-daemon OR postmaster) newer_than:7d', 0, 30).forEach(function (th) {

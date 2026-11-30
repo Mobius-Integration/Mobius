@@ -323,7 +323,7 @@ export async function fillQueue(env, { now = new Date(), maxScan = 60, rand = Ma
 export async function scheduleFollowups(env, now = new Date()) {
   const db = env.DB;
   const nowS = sqlTime(now);
-  const stop = "o.replied_at IS NULL AND o.bounced_at IS NULL AND o.no_followups = 0";
+  const stop = "o.replied_at IS NULL AND o.bounced_at IS NULL AND o.no_followups = 0 AND COALESCE(o.sent_via, '') <> 'form'";
   const first = await db.prepare(
     `SELECT o.id, o.prospect_id FROM outreach o JOIN prospects p ON p.id = o.prospect_id
       WHERE o.id = (SELECT MAX(id) FROM outreach WHERE prospect_id = o.prospect_id)
@@ -589,7 +589,7 @@ export async function outboxTick(env, { now = new Date() } = {}) {
     `SELECT t.id AS tid, t.n, o.id AS oid, o.prospect_id, o.link_code, o.draft_subject, o.quoted, o.thread_ref, COALESCE(o.sent_to, o.contact_email) AS "to",
             p.domain, p.website, p.name, p.category, p.track, p.kind
        FROM touches t JOIN outreach o ON o.id = t.outreach_id JOIN prospects p ON p.id = t.prospect_id
-      WHERE t.state = 'queued' AND t.due_at <= ? AND p.status = 'sent' AND o.replied_at IS NULL AND o.bounced_at IS NULL AND o.no_followups = 0
+      WHERE t.state = 'queued' AND t.due_at <= ? AND p.status = 'sent' AND o.replied_at IS NULL AND o.bounced_at IS NULL AND o.no_followups = 0 AND COALESCE(o.sent_via, '') <> 'form'
       ORDER BY t.due_at, t.id LIMIT 3`,
   ).bind(nowS).all();
   for (const row of touches.results || []) {
@@ -652,7 +652,11 @@ async function pollEvents(env, st, now) {
   const { results } = await db.prepare(
     `SELECT DISTINCT lower(COALESCE(sent_to, contact_email)) AS a FROM outreach WHERE founder_status = 'sent' AND sent_at >= ? AND COALESCE(sent_to, contact_email) IS NOT NULL LIMIT 100`,
   ).bind(sqlTime(new Date(now.getTime() - 30 * 86400000))).all();
-  const res = await callAgent(agentCfg(st), "poll", { since, watch: (results || []).map((r) => r.a) });
+  const { results: watchForms } = await db.prepare(
+    "SELECT p.domain, o.link_code AS code FROM outreach o JOIN prospects p ON p.id = o.prospect_id " +
+    "WHERE o.sent_via = 'form' AND o.sent_at >= ? ORDER BY o.sent_at DESC LIMIT 150",
+  ).bind(sqlTime(new Date(now.getTime() - 30 * 86400000))).all();
+  const res = await callAgent(agentCfg(st), "poll", { since, watch: (results || []).map((r) => r.a), watchForms });
   if (!res || !res.ok) throw new Error((res && res.error) || "the agent didn't answer the poll");
   const seen = new Set(parseJson(st.seen_msgs, []));
   const fresh = (res.events || []).filter((e) => e && e.id && !seen.has(e.id));
@@ -667,6 +671,18 @@ async function pollEvents(env, st, now) {
 }
 
 const gmailLink = (env, threadId) => (threadId ? `https://mail.google.com/mail/?authuser=${encodeURIComponent(env.FOUNDER_FROM || "")}#all/${encodeURIComponent(threadId)}` : null);
+
+export async function matchFormReply(db, from, code) {
+  if (/^[a-z2-9]{6}$/.test(code || "")) {
+    const match = await db.prepare("SELECT prospect_id AS prospectId FROM outreach WHERE sent_via = 'form' AND link_code = ?").bind(code).first();
+    if (match) return match;
+  }
+  const domain = from.split("@").at(-1).replace(/^www\./, "");
+  if (!from.includes("@") || !domain) return null;
+  return db.prepare("SELECT p.id AS prospectId FROM prospects p JOIN outreach o ON o.prospect_id = p.id " +
+    "WHERE o.sent_via = 'form' AND (? = p.domain OR substr(?, -length(p.domain)-1) = '.' || p.domain) " +
+    "ORDER BY length(p.domain) DESC, o.id DESC LIMIT 1").bind(domain, domain).first();
+}
 
 async function handleEvent(env, e) {
   const db = env.DB;
@@ -687,10 +703,13 @@ async function handleEvent(env, e) {
   const from = String(e.from || "").toLowerCase();
   let match = e.thread_id ? await db.prepare("SELECT prospect_id AS prospectId FROM outreach WHERE thread_ref = ? ORDER BY id DESC LIMIT 1").bind(e.thread_id).first() : null;
   if (!match && from.includes("@")) match = await matchSentCopy(db, [from], e.subject);
+  const formMatch = match ? null : await matchFormReply(db, from, e.form_code);
+  match ||= formMatch;
   if (!match) return; // not one of ours
   const p = await db.prepare("SELECT id, name, domain FROM prospects WHERE id = ?").bind(match.prospectId).first();
   if (!p) return;
-  const kind = classifyReply({ subject: e.subject, text: e.text, auto: !!e.auto });
+  const bareNo = !e.auto && formMatch && /^\s*no[.!]?\s*$/i.test(String(e.text || "").split(/\r?\n\s*\r?\n/)[0]);
+  const kind = bareNo ? "stop" : classifyReply({ subject: e.subject, text: e.text, auto: !!e.auto });
   const snippet = String(e.text || "").replace(/\s+/g, " ").trim().slice(0, 300);
   const link = gmailLink(env, e.thread_id);
   if (kind === "auto") {

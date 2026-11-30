@@ -14,19 +14,23 @@ const MAY_ROUTE = `p.c_route IS NULL AND ${UNSUPPRESSED} AND (
   ))
 )`;
 
-function enqueueDeep(db, id, why) {
+function enqueueDeep(db, id, why, formState) {
   return db.prepare(`INSERT INTO deep_search (prospect_id, why)
-    SELECT id, ? FROM prospects WHERE id = ? AND c_route = 'deep'
-    ON CONFLICT(prospect_id) DO NOTHING`).bind(why, id);
+    SELECT p.id, ? FROM prospects p WHERE p.id = ? AND c_route = 'deep'
+      AND (? IS NULL OR EXISTS (SELECT 1 FROM form_jobs f WHERE f.prospect_id = p.id AND f.state = ?))
+    ON CONFLICT(prospect_id) DO NOTHING`).bind(why, id, formState, formState);
 }
 
-// Form outcomes can hand the same prospect to deep search without re-queueing a completed search.
-export async function sendToDeepSearch(db, prospectId, why) {
-  await db.batch([
+// A form outcome and its handoff share one transaction.
+export function sendToDeepSearch(db, prospectId, why, { update, formState = null } = {}) {
+  return db.batch([
+    ...(update ? [update] : []),
     db.prepare(`UPDATE prospects AS p SET c_route = 'deep', updated_at = datetime('now')
       WHERE p.id = ? AND (${MAY_ROUTE} OR
-        (p.c_route = 'form' AND p.status = 'digested' AND ${UNSUPPRESSED}))`).bind(prospectId),
-    enqueueDeep(db, prospectId, why),
+        (p.c_route = 'form' AND p.status = 'digested' AND ${UNSUPPRESSED}))
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM form_jobs f WHERE f.prospect_id = p.id AND f.state = ?))`)
+      .bind(prospectId, formState, formState),
+    enqueueDeep(db, prospectId, why, formState),
   ]);
 }
 

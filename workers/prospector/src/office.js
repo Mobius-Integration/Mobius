@@ -5,6 +5,7 @@ import { siteTrafficTotals } from "./board.js";
 import { readBrief, modelText } from "./studio.js";
 import { galleryMockup, postGallery, MOCKUP_MAX } from "./gallery.js";
 import { callAgent } from "./agent.js";
+import { formActivityLine } from "./forms.js";
 
 const STEPS = ["chief:open", "growth:work", "studio:work", "growth:discuss", "studio:discuss", "chief:wrap"];
 // Each standup hands Growth and Studio one assigned job, rotating by run id, so runs produce new work instead of recaps.
@@ -84,15 +85,16 @@ export function officeSlot(date=new Date()){
  const d=new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"}).format(date);
  return `${d} ${String(hour).padStart(2,"0")}`;
 }
-export function eveningSummaryText({made=[],proposals=[],builder=[],held=[],replies=[],outreach={},site=null}={}) {
+export function eveningSummaryText({made=[],proposals=[],builder=[],held=[],replies=[],outreach={},site=null,forms=""}={}) {
  const lines=[];
  if(made.length) lines.push(`Made today: ${made.length} #gallery post${made.length===1?"":"s"}`, ...made.slice(0,6).map(x=>`${String(x.caption||"Gallery post").split("\n")[0].replace(/\*\*/g,"").slice(0,100)} — https://discord.com/channels/${x.guild}/${x.channel_id}/${x.message_id}`));
  if(proposals.length||builder.length||held.length||replies.length){lines.push("Needs your tap:");for(const p of proposals)lines.push(`Proposal: ${p.title} https://discord.com/channels/${p.guild}/${p.channel_id}/${p.thread_id}`);for(const x of builder)lines.push(`Builder review: ${x.title}`);for(const x of held)lines.push(`Held email: ${x}`);for(const x of replies)lines.push(`Reply draft: ${x}`);}
  const counts=[`first emails ${outreach.first||0}`,`follow-ups ${outreach.follow||0}`,`human clicks ${outreach.clicks||0}`,`replies ${outreach.replies||0}`,`bounces ${outreach.bounces||0}`];
  if(counts.some((x,i)=>Number(Object.values(outreach)[i])>0))lines.push(`Outreach today: ${counts.join(" · ")}`);
  const siteLine=site?`Site: ${site.visitors} visitors, ${site.views} page views, ${site.starts} form starts, ${site.submits} submits (today)`:"";
- if(!siteLine)return (lines.length?lines.join("\n"):"Nothing new today.").slice(0,1899);
- return lines.length?lines.join("\n").slice(0,1898-siteLine.length)+"\n"+siteLine:siteLine;
+ const ending = [forms, siteLine].filter(Boolean).join("\n");
+ if (!ending) return (lines.length ? lines.join("\n") : "Nothing new today.").slice(0, 1899);
+ return lines.length ? lines.join("\n").slice(0, 1898 - ending.length) + "\n" + ending : ending;
 }
 const nyDay=(d)=>new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"}).format(d);
 export async function postEveningSummary(env,now=new Date()) {
@@ -109,15 +111,16 @@ export async function postEveningSummary(env,now=new Date()) {
  ]);
  const guild=c.guild_id||c.guild||"@me", links=gallery.results||[], props=(proposals.results||[]).map(p=>({...p,guild,channel_id:c.channels.tasks}));
  const from=sqlTime(etToUtc(day,0,0)),to=sqlTime(etToUtc(addDays(day,1),0,0));
- const [first,touch,reply,bounce,clicks,site]=await Promise.all([
+ const [first,touch,reply,bounce,clicks,site,forms]=await Promise.all([
   env.DB.prepare("SELECT COUNT(*) AS n FROM outreach WHERE sent_via='auto' AND sent_at>=? AND sent_at<?").bind(from,to).first(),
   env.DB.prepare("SELECT COUNT(*) AS n FROM touches WHERE state='sent' AND sent_at>=? AND sent_at<?").bind(from,to).first(),
   env.DB.prepare("SELECT COUNT(*) AS n FROM replies WHERE received_at>=? AND received_at<?").bind(from,to).first(),
   env.DB.prepare("SELECT COUNT(*) AS n FROM outreach WHERE bounced_at IS NOT NULL AND bounced_at>=? AND bounced_at<?").bind(from,to).first(),
   env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE likely_bot=0 AND clicked_at>=? AND clicked_at<?").bind(from,to).first(),
-  siteTrafficTotals(env.DB,from,to).catch(()=>null)
+  siteTrafficTotals(env.DB,from,to).catch(()=>null),
+  formActivityLine(env.DB,from,to)
  ]);
- const text=eveningSummaryText({made:links.map(x=>({...x,guild})),proposals:props,builder:builder.results||[],held:(held.results||[]).map(x=>x.label),replies:(replies.results||[]).map(x=>x.label),outreach:{first:first?.n||0,follow:touch?.n||0,clicks:clicks?.n||0,replies:reply?.n||0,bounces:bounce?.n||0},site});
+ const text=eveningSummaryText({made:links.map(x=>({...x,guild})),proposals:props,builder:builder.results||[],held:(held.results||[]).map(x=>x.label),replies:(replies.results||[]).map(x=>x.label),outreach:{first:first?.n||0,follow:touch?.n||0,clicks:clicks?.n||0,replies:reply?.n||0,bounces:bounce?.n||0},site,forms});
  const {discordSend}=await import("./discord.js");const summary=await discordSend(env,"hq",{content:text});try{const {postLibrarySummary}=await import("./library.js");await postLibrarySummary(env,c.channels.hq);}catch(e){console.error("prospector: ready-to-post list failed:",e?.message||"unknown error");}if(summary?.id)await env.DB.prepare("INSERT INTO meta(key,value) VALUES('office_evening_summary_message',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(summary.id).run();
  await env.DB.prepare("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(key,day).run();return true;
 }
