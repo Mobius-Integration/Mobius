@@ -120,8 +120,8 @@ export function bestEmail(html, siteUrl) {
   return b ? b.email : null;
 }
 
-const hrefOf = (attrs) => ((/\shref\s*=\s*["']([^"']+)["']/i.exec(" " + attrs) || /\shref\s*=\s*([^\s>"']+)/i.exec(" " + attrs)) || [])[1];
-const labelOf = (inner) => inner.replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/\s+/g, " ").trim();
+export const hrefOf = (attrs) => ((/\shref\s*=\s*["']([^"']+)["']/i.exec(" " + attrs) || /\shref\s*=\s*([^\s>"']+)/i.exec(" " + attrs)) || [])[1];
+export const labelOf = (inner) => inner.replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/\s+/g, " ").trim();
 const NOT_A_PAGE = /\.(pdf|docx?|xlsx?|png|jpe?g|gif|svg|webp|zip|mp4)(\?|$)/i;
 
 // The site's own contact page, or null: a link whose text says "contact" (or "get in touch") or whose

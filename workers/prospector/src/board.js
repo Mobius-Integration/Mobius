@@ -11,7 +11,7 @@
 //   GET  /ops/b/<exp>/<sig>          the board (?do=<action>&id=<n> applies a digest button, undoable);
 //                                    remembers this device (src/tokens.js)
 //   POST /ops/b/<exp>/<sig>/mark     {"id": n, "action": "sent|skip|never|replied|unreplied|undo"}
-//   POST /ops/b/<exp>/<sig>/more     draft DIGEST_SIZE more prospects onto the board (no email)
+//   POST /ops/b/<exp>/<sig>/more     top up auto-send, or draft more prospects while it is paused
 //   POST /ops/b/<exp>/<sig>/auto     {"action": "pause|resume|fill"}: the auto-send panel
 //   POST /ops/b/<exp>/<sig>/writeup  {"id": n}: make the write-up PDF for prospect n (src/writeup.js)
 //   GET  /ops/b/<exp>/<sig>/writeup/<w>  write-up w's PDF
@@ -278,12 +278,14 @@ export async function handleOps(request, env) {
 
   // sub === "more"
   try {
-    // With auto-send on, Get more tops up the automatic queue, and drafts cards only for businesses with no email.
     const auto = await autoState(env);
-    const queued = auto.running ? (await fillQueue(env, { maxScan: 24 })).queued : 0;
-    const items = await prepareItems(env, num(env.DIGEST_SIZE, 5, 1, 10), { noEmailOnly: auto.running });
+    if (auto.running) {
+      const { queued } = await fillQueue(env, { maxScan: 24 });
+      return json(200, { ok: true, added: queued, queued, message: `${queued} more queued.` });
+    }
+    const items = await prepareItems(env, num(env.DIGEST_SIZE, 5, 1, 10));
     if (items.length) await recordDigest(env.DB, items, "board");
-    return json(200, { ok: true, added: items.length + queued, queued });
+    return json(200, { ok: true, added: items.length, queued: 0 });
   } catch (e) {
     console.error("prospector: board more failed:", e && e.message);
     return json(500, { ok: false, error: "Couldn't draft more right now. Try again in a minute." });
@@ -307,8 +309,10 @@ const COLUMNS = `p.id, p.domain, p.website, p.name, p.category, p.kind, p.track,
 
 async function loadBoard(env) {
   const db = env.DB;
-  const [ready, done, stats, writeups, replies, results] = await db.batch([
-    db.prepare(`SELECT ${COLUMNS} WHERE p.status = 'digested' ORDER BY p.score DESC, p.id LIMIT 60`),
+  const [ready, done, stats, writeups, replies, results, contacts] = await db.batch([
+    db.prepare(`SELECT ${COLUMNS} WHERE p.status = 'digested'
+      AND COALESCE(o.auto_state, '') != 'form' AND COALESCE(p.c_route, '') != 'deep'
+      ORDER BY CASE WHEN o.auto_state IN ('queued','held') THEN 0 ELSE 1 END, p.score DESC, p.id LIMIT 60`),
     db.prepare(`SELECT ${COLUMNS} WHERE p.status IN ('sent','skipped','suppressed') AND p.updated_at >= datetime('now','-30 days') ORDER BY p.updated_at DESC LIMIT 60`),
     db.prepare(
       `SELECT
@@ -329,8 +333,15 @@ async function loadBoard(env) {
          FROM outreach o JOIN prospects p ON p.id = o.prospect_id
         WHERE o.founder_status = 'sent' AND o.id = (SELECT MAX(id) FROM outreach WHERE prospect_id = p.id)`,
     ),
+    db.prepare(`SELECT
+      (SELECT COUNT(*) FROM form_jobs WHERE state = 'queued') AS forms_queued,
+      (SELECT COUNT(*) FROM form_jobs WHERE state IN ('submitted','unconfirmed')) AS forms_sent,
+      (SELECT COUNT(*) FROM deep_search WHERE state IN ('queued','searching')) AS deep_waiting,
+      (SELECT COUNT(*) FROM deep_search WHERE state = 'found') AS deep_found,
+      (SELECT COUNT(*) FROM deep_search WHERE state = 'none') AS deep_none`),
   ]);
   return {
+    contacts: contacts.results?.[0] || {},
     results: results.results || [],
     ready: ready.results || [], done: done.results || [], stats: (stats.results && stats.results[0]) || {},
     writeups: new Map((writeups.results || []).map((w) => [w.prospect_id, w.wid])),
@@ -575,15 +586,14 @@ ${s.paused && s.reason ? `<p class="note">${esc(s.reason)}</p>` : ""}
 
 async function boardPage(env, base, platform, range) {
   const window = trafficWindow(range);
-  const [{ ready: readyAll, done, stats, writeups, replies, results }, sum, traffic] = await Promise.all([
+  const [{ ready: readyAll, done, stats, writeups, replies, results, contacts }, sum, traffic] = await Promise.all([
     loadBoard(env), autoSummary(env), loadSiteTraffic(env.DB, window).catch(() => null),
   ]);
   const ctx = { base, writeups, replies };
   const queued = readyAll.filter((r) => r.auto_state === "queued").sort((a, b) => String(a.send_at).localeCompare(String(b.send_at)));
-  const ready = readyAll.filter((r) => r.auto_state !== "queued");
-  const needYou = ready.filter((r) => r.auto_state === "held" || !r.contact_email);
-  const prospects = ready.filter((r) => !needYou.includes(r));
-  const partners = prospects.filter((r) => r.track === "partner");
+  const needYou = readyAll.filter((r) => r.auto_state === "held");
+  const manual = !sum.connected || sum.paused;
+  const prospects = readyAll.filter((r) => !["held", "queued"].includes(r.auto_state) && (manual || r.contact_email));
   const repliedDone = done.filter((r) => r.replied_at || replies.has(r.id) || writeups.has(r.id));
   const outreachDone = done.filter((r) => !repliedDone.includes(r));
   const replyCount = [...replies.values()].filter((r) => ["new", "drafting", "drafted", "failed"].includes(r.state)).length;
@@ -593,7 +603,7 @@ async function boardPage(env, base, platform, range) {
 <header class="top">
 <p class="eyebrow">Mobius Integration</p>
 <h1>Prospect board</h1>
-<p class="stats"><strong>${queued.length}</strong> sending automatically · <strong>${ready.length}</strong> need you · <strong>${stats.sent7 || 0}</strong> sent this week · <strong>${stats.replies || 0}</strong> ${stats.replies === 1 ? "reply" : "replies"} from ${plural(stats.sent_all || 0, "email", "emails")} · ${plural(stats.pool || 0, "more checked prospect", "more checked prospects")} and ${plural(stats.partners || 0, "partner", "partners")} in the queue</p>
+<p class="stats"><strong>${queued.length}</strong> sending automatically · <strong>${needYou.length}</strong> need you · <strong>${stats.sent7 || 0}</strong> sent this week · <strong>${stats.replies || 0}</strong> ${stats.replies === 1 ? "reply" : "replies"} from ${plural(stats.sent_all || 0, "email", "emails")} · ${plural(stats.pool || 0, "more checked prospect", "more checked prospects")} and ${plural(stats.partners || 0, "partner", "partners")} in the queue</p>
 <button type="button" class="btn primary" id="more" data-size="${size}">Get ${size} more</button>
 ${env.DISCORD_APP_ID && env.DISCORD_PUBLIC_KEY ? `<div class="row"><label for="discord-key">Discord bot key</label><input id="discord-key" type="password" autocomplete="off" spellcheck="false"><button type="button" class="btn" id="discord-key-save">Save key</button></div><div class="row"><label for="discord-guild">Discord server ID</label><input id="discord-guild" inputmode="numeric" autocomplete="off"><button type="button" class="btn" id="discord-setup">Set up Discord</button></div>` : ""}
 </header>
@@ -601,8 +611,9 @@ ${env.DISCORD_APP_ID && env.DISCORD_PUBLIC_KEY ? `<div class="row"><label for="d
 ${[["today","Today",0], ["need-you","Need you",needYou.length], ["replies","Replies",replyCount], ["outreach","Outreach",0], ["prospects","Prospects",0], ["results","Results",0], ["site-traffic","Site traffic",0], ["how","How it works",0]].map(([id,label,count]) => `<button class="tab" id="tab-${id}" role="tab" aria-selected="false" aria-controls="panel-${id}" tabindex="-1" data-tab="${id}">${label}${count ? ` <span class="tab-count">${count}</span>` : ""}</button>`).join("")}
 </nav>
 <div class="tab-panel" id="panel-today" role="tabpanel" aria-labelledby="tab-today">${autoPanel(sum)}
+<p class="muted">Forms: ${contacts.forms_queued || 0} queued, ${contacts.forms_sent || 0} sent · Deeper search: ${contacts.deep_waiting || 0} waiting, ${contacts.deep_found || 0} found, ${contacts.deep_none || 0} no route</p>
 ${queued.length ? `<section aria-labelledby="h-queued"><h2 id="h-queued">Sending automatically</h2><p class="muted">These go out by themselves at the time shown, after a fresh look at their site. Tap Cancel this send to take one back.</p>${queued.map((r) => card(r, env, platform, ctx)).join("\n")}</section>` : `<p class="empty">Nothing is scheduled to send right now.</p>`}</div>
-<div class="tab-panel" id="panel-need-you" role="tabpanel" aria-labelledby="tab-need-you"><section aria-labelledby="h-ready"><h2 id="h-ready">Need you</h2>${needYou.length ? needYou.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">Nothing needs you right now. Tap Get ${size} more, or wait for tomorrow morning's email.</p>`}</section></div>
+<div class="tab-panel" id="panel-need-you" role="tabpanel" aria-labelledby="tab-need-you"><section aria-labelledby="h-ready"><h2 id="h-ready">Need you</h2>${needYou.length ? needYou.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">No emails are held for review.</p>`}</section></div>
 <div class="tab-panel" id="panel-replies" role="tabpanel" aria-labelledby="tab-replies">${repliedDone.length ? `<section aria-labelledby="h-replies"><h2 id="h-replies">Replies and write-ups</h2>${repliedDone.map((r) => card(r, env, platform, ctx)).join("\n")}</section>` : `<p class="empty">No recent replies or write-ups.</p>`}</div>
 <div class="tab-panel" id="panel-outreach" role="tabpanel" aria-labelledby="tab-outreach">${autoPanel(sum)}<section aria-labelledby="h-outreach"><h2 id="h-outreach">Outreach and follow-ups</h2>${outreachDone.length ? outreachDone.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">No completed outreach in the last 30 days.</p>`}</section></div>
 <div class="tab-panel" id="panel-prospects" role="tabpanel" aria-labelledby="tab-prospects"><section aria-labelledby="h-prospects"><h2 id="h-prospects">Prospects and partners</h2>${prospects.length ? prospects.map((r) => card(r, env, platform, ctx)).join("\n") : `<p class="empty">No prospects are ready. Use Get ${size} more to look for checked businesses.</p>`}</section></div>
@@ -611,7 +622,7 @@ ${queued.length ? `<section aria-labelledby="h-queued"><h2 id="h-queued">Sending
 <div class="tab-panel" id="panel-how" role="tabpanel" aria-labelledby="tab-how"><footer class="how"><h2>How this works</h2><ul>
 <li><strong>Auto-send</strong> emails every business that has an email address on its own website, a person's own address (jane@) ahead of a shared one (info@): first emails on weekday mornings from 9:30 AM Eastern (all before noon on the day before a holiday), up to two every 15 minutes, from your mario@ mailbox, a few a day at first. Before each one it looks at their site again, and if a finding is gone or the site doesn't load, it holds the email for you instead. A nudge follows on day 4 and a last note a week later, as replies in the same email thread. A reply, a bounce or a STOP ends everything for that business, and every email is in your Gmail Sent folder.</li>
 <li><strong>When someone replies</strong>, a draft answer appears in that Gmail thread within about 15 minutes, and you get an email about it. If they want the write-up the first email offered, it's made in a real browser (screenshots, an example of each finding outlined in red) and attached as a PDF. Nothing is sent until you read the draft and tap Send. <strong>Make write-up (PDF)</strong> on any card makes one by hand, for a call or a walk-in.</li>
-<li><strong>Need you</strong> holds the businesses auto-send can't email: no address on their site (use their contact form or call them), or an email it held back.</li>
+<li><strong>Need you</strong> holds emails auto-send held back for you to review.</li>
 <li><strong>Write in Gmail</strong> opens the drafted email in the Gmail app on your phone (Gmail on the web on a computer), addressed to them when their site lists an email. Read it, change anything you like, and send it from your Mobius account. A hidden copy goes to ${ops}, and this board marks it sent by itself.</li>
 <li>Each draft already ends with your signature (name, title, phone, website) and the one-line notice the law requires in marketing emails. Gmail never adds its own signature to an email that opens already written, so nothing appears twice.</li>
 <li>Using their contact form? Tap <strong>Copy message</strong> (it leaves out the email-only notice), paste it into the form, then tap <strong>Sent ✓</strong>.</li>
@@ -1018,14 +1029,21 @@ const SCRIPT = `
     more.disabled = true;
     more.textContent = "Finding and drafting, about 30 seconds...";
     post("/more", {}).then(function (d) {
-      if (d.httpOk && d.ok && d.added) { location.reload(); return; }
-      say(d.error || (d.ok ? "Nothing new to add right now: today's automatic queue is full, or every business with an email already has its turn." : "That didn't work. Try again in a minute."));
+      if (d.httpOk && d.ok && d.added) {
+        if (d.message) { try { sessionStorage.setItem("prospector-more", d.message); } catch (_) {} }
+        location.reload(); return;
+      }
+      say(d.error || d.message || (d.ok ? "No more prospects are ready right now." : "That didn't work. Try again in a minute."));
       more.disabled = false; more.textContent = label;
     }, function () {
       say("That didn't work. Try again in a minute.");
       more.disabled = false; more.textContent = label;
     });
   });
+  try {
+    var moreMessage = sessionStorage.getItem("prospector-more");
+    if (moreMessage) { sessionStorage.removeItem("prospector-more"); say(moreMessage); }
+  } catch (_) {}
   // A button in the digest email lands here as ?do=sent&id=123: apply it where it can be undone.
   var q = new URLSearchParams(location.search);
   var doAct = q.get("do"), doId = Number(q.get("id"));

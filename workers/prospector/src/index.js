@@ -19,6 +19,8 @@ import { planHarvest, runHarvestTile, logRun } from "./overpass.js";
 import { scoreProspect } from "./score.js";
 import { buildDigest, recordDigest, countReady, esc } from "./digest.js";
 import { outboxTick, fillQueue, autoState, dailyPlanEmail } from "./outbox.js";
+import { routeContacts } from "./routes.js";
+import { runDeepSearch } from "./deep-search.js";
 import { readRawMessage, extractPlainText, parseCommands, decodeMimeHeader, addressesIn } from "./commands.js";
 import { handleOps } from "./board.js";
 import { markProspect, matchSentCopy } from "./marks.js";
@@ -72,6 +74,14 @@ export default {
           try { await outboxTick(env); } catch (e) {
             console.error("prospector: outbox failed:", e && e.message);
             try { await logRun(env.DB, "outbox", false, { error: e && e.message }); } catch {}
+          }
+          const now = new Date(controller.scheduledTime ?? Date.now());
+          // Preserve manual drafting while auto-send is paused or disconnected.
+          if ((await autoState(env)).running) {
+            try { await routeContacts(env, { now }); }
+            catch (e) { console.error("prospector: contact routing failed:", e?.message); }
+            try { await runDeepSearch(env, { now }); }
+            catch (e) { console.error("prospector: deeper contact search failed:", e?.message); }
           }
         }
       }
@@ -273,9 +283,9 @@ export async function checkBatch(env, onPc = false) {
 // ---------------------------------------------------------------------------
 // Digest
 
-export async function sendDigest(env, limit, opts = {}) {
+export async function sendDigest(env, limit) {
   if (!env.FOUNDER_TO) throw new Error("FOUNDER_TO secret is not set");
-  const digest = await buildDigest(env, limit, opts);
+  const digest = await buildDigest(env, limit);
   if (!digest) return { sent: 0 };
   await sendToFounder(env, digest.subject, digest.text, digest.html);
   const { discordSend } = await import("./discord.js");
@@ -287,8 +297,7 @@ export async function sendDigest(env, limit, opts = {}) {
 // Weekday mornings: top the board up to READY_CAP prospects waiting to be sent, and email the new ones.
 // A full board gets no new picks (they'd only pile up); on Mondays it gets a reminder instead.
 async function dailyDigest(env) {
-  // With auto-send on: queue the day's first emails and send the founder the plan. The board's manual
-  // picks are then only the businesses with no email address on their site.
+  // With auto-send on, the founder gets the automatic sending plan.
   const auto = await autoState(env);
   if (auto.running) {
     try {
@@ -299,8 +308,9 @@ async function dailyDigest(env) {
       console.error("prospector: auto fill failed:", e && e.message);
       try { await logRun(env.DB, "auto_fill", false, { error: e && e.message }); } catch {}
     }
+    return;
   }
-  const size = auto.running ? Math.min(3, num(env.DIGEST_SIZE, 5, 1, 10)) : num(env.DIGEST_SIZE, 5, 1, 10);
+  const size = num(env.DIGEST_SIZE, 5, 1, 10);
   const waiting = await countReady(env.DB);
   const room = num(env.READY_CAP, 15, 1, 100) - waiting;
   if (room <= 0) {
@@ -308,8 +318,8 @@ async function dailyDigest(env) {
     await logRun(env.DB, "digest", true, { skipped: "board full", waiting });
     return;
   }
-  const r = await sendDigest(env, Math.min(size, room), { noEmailOnly: auto.running });
-  if (!r.sent) await logRun(env.DB, "digest", true, { skipped: auto.running ? "no businesses without an email are waiting" : "no checked prospects above MIN_SCORE", waiting });
+  const r = await sendDigest(env, Math.min(size, room));
+  if (!r.sent) await logRun(env.DB, "digest", true, { skipped: "no checked prospects above MIN_SCORE", waiting });
 }
 
 async function sendBoardReminder(env, waiting) {

@@ -42,18 +42,17 @@ export const PICK_COLUMNS = `p.id, p.domain, p.website, p.name, p.category, p.ki
 // Belt and braces for checks stored before the parked-page guard: a page with no images, no viewport tag
 // and no title is a redirect stub or parking page, not a business website.
 export const NOT_PARKED = "NOT (COALESCE(c.imgs_total, 0) = 0 AND c.viewport = 0 AND c.issues_json LIKE '%No page title%')";
-// With auto-send on, the board's manual picks are the businesses it can't email: none found, or only an
-// address on an unrelated domain (the founder decides about those).
-const NO_EMAIL_FOUND = "AND p.c_checked_at IS NOT NULL AND COALESCE(p.c_auto, 0) = 0";
+// Form and deeper-search jobs already have their own workflow.
+const MANUAL_PICK = "(p.c_route IS NULL OR p.c_route = 'email')";
 
-export async function pickProspects(db, limit, minScore = 0, { noEmailOnly = false } = {}) {
+export async function pickProspects(db, limit, minScore = 0) {
   if (limit < 1) return [];
   const { results } = await db.prepare(
     `SELECT ${PICK_COLUMNS}
        FROM prospects p
        JOIN checks c ON c.id = (SELECT MAX(id) FROM checks WHERE prospect_id = p.id)
       WHERE p.status = 'checked' AND p.track = 'client' AND p.sightings < 3 AND p.score >= ? AND p.domain NOT IN (SELECT value FROM suppression)
-        AND ${NOT_PARKED} ${noEmailOnly ? NO_EMAIL_FOUND : ""}
+        AND ${NOT_PARKED} AND ${MANUAL_PICK}
       ORDER BY p.score DESC, p.id
       LIMIT ?`
   ).bind(minScore, limit).all();
@@ -62,26 +61,26 @@ export async function pickProspects(db, limit, minScore = 0, { noEmailOnly = fal
 
 // Referral partners: any checked partner whose site loaded (their site's problems aren't the pitch),
 // lawyers first, then accountants, then the rest (see PARTNER_KINDS).
-export async function pickPartners(db, limit, { noEmailOnly = false } = {}) {
+export async function pickPartners(db, limit) {
   if (limit < 1) return [];
   const { results } = await db.prepare(
     `SELECT ${PICK_COLUMNS}
        FROM prospects p
        JOIN checks c ON c.id = (SELECT MAX(id) FROM checks WHERE prospect_id = p.id)
       WHERE p.status = 'checked' AND p.track = 'partner' AND p.sightings < 3 AND p.domain NOT IN (SELECT value FROM suppression)
-        AND ${NOT_PARKED} ${noEmailOnly ? NO_EMAIL_FOUND : ""}
+        AND ${NOT_PARKED} AND ${MANUAL_PICK}
       ORDER BY ${PARTNER_PRIORITY_SQL}, p.id
       LIMIT ?`
   ).bind(limit).all();
   return results || [];
 }
 
-// Drafts waiting for the founder. Emails the auto-sender has queued don't count: it handles those.
+// Drafts waiting for the founder while the manual digest is running.
 export async function countReady(db) {
   const row = await db.prepare(
     `SELECT COUNT(*) AS n FROM prospects p
        LEFT JOIN outreach o ON o.id = (SELECT MAX(id) FROM outreach WHERE prospect_id = p.id)
-      WHERE p.status = 'digested' AND COALESCE(o.auto_state, '') != 'queued'`,
+      WHERE p.status = 'digested' AND ${MANUAL_PICK} AND COALESCE(o.auto_state, '') NOT IN ('queued','form')`,
   ).first();
   return (row && row.n) || 0;
 }
@@ -393,11 +392,10 @@ export async function prepareOne(env, p, contact = null) {
 }
 
 // Each batch (weekday digest or Get more) holds up to PARTNER_SLOTS referral partners (default 1); the
-// other places go to client prospects by score. With `noEmailOnly` (auto-send is on) only businesses
-// where no email address was found are picked: those need the founder (a contact form or a call).
-export async function prepareItems(env, limit, { noEmailOnly = false } = {}) {
-  const partners = await pickPartners(env.DB, Math.min(limit, num(env.PARTNER_SLOTS, 1, 0, 5)), { noEmailOnly });
-  const clients = await pickProspects(env.DB, limit - partners.length, num(env.MIN_SCORE, 30, 0, 100), { noEmailOnly });
+// other places go to client prospects by score.
+export async function prepareItems(env, limit) {
+  const partners = await pickPartners(env.DB, Math.min(limit, num(env.PARTNER_SLOTS, 1, 0, 5)));
+  const clients = await pickProspects(env.DB, limit - partners.length, num(env.MIN_SCORE, 30, 0, 100));
   return Promise.all([...partners, ...clients].map((p) => prepareOne(env, p)));
 }
 
@@ -426,20 +424,16 @@ function contactText(c) {
   return "No email or contact page found automatically. Check their site, or call.";
 }
 
-export async function buildDigest(env, limit, { noEmailOnly = false } = {}) {
-  const items = await prepareItems(env, limit, { noEmailOnly });
+export async function buildDigest(env, limit) {
+  const items = await prepareItems(env, limit);
   if (items.length < 1) return null;
   const board = await boardUrl(env);
   const waiting = await countReady(env.DB); // already on the board, from earlier digests
   const act = (p, what) => `${board}?do=${what}&id=${p.id}`;
 
   const top = Math.max(...items.map((i) => i.p.score || 0));
-  const subject = noEmailOnly
-    ? `${items.length} business${items.length === 1 ? "" : "es"} that need you (no email found)`
-    : `${items.length} new prospect${items.length === 1 ? "" : "s"} ready to send (top score ${top})`;
-  const intro = noEmailOnly
-    ? "Auto-send handles every business with an email on its website. These have none, so they're yours: use their contact form (tap Copy message on the board, paste it, then tap Sent) or call them. Nothing has been sent to anyone."
-    : "Drafts only: nothing has been sent to anyone. Tap Write email, read it, and send it yourself. Emails sent from that button are marked sent on your board automatically. Using their contact form instead? Paste the message there, then tap Sent.";
+  const subject = `${items.length} new prospect${items.length === 1 ? "" : "s"} ready to send (top score ${top})`;
+  const intro = "These drafts are ready to review in the board’s Prospects tab. Tap Write email to read and send a draft yourself. Emails sent from that button are marked sent automatically. For a contact form, copy the draft from the board, paste it into the form, then tap Sent.";
   const later = waiting ? `${waiting} earlier ${waiting === 1 ? "prospect is" : "prospects are"} still waiting on your board.` : "";
 
   const t = [subject, "", intro, "", `Your prospect board: ${board}`, `Anytime: ${homeUrl(env)} (bookmark it or add it to your Home Screen)`];
@@ -503,9 +497,10 @@ export async function recordDigest(db, items, via = "digest") {
   const stmts = [];
   for (const { p, draft, full, contact } of items) {
     const c = contact || NO_CONTACT;
-    stmts.push(db.prepare("INSERT INTO outreach (prospect_id, digest_date, draft_subject, draft_body, model, contact_email, contact_url, contact_form, angle) VALUES (?,?,?,?,?,?,?,?,?)")
-      .bind(p.id, date, draft.subject, full, draft.model, c.email || null, c.url ? String(c.url).slice(0, 500) : null, c.form ? 1 : 0, draft.angle || null));
-    stmts.push(db.prepare("UPDATE prospects SET status='digested', updated_at=datetime('now') WHERE id=? AND status='checked'").bind(p.id));
+    stmts.push(db.prepare(`INSERT INTO outreach (prospect_id, digest_date, draft_subject, draft_body, model, contact_email, contact_url, contact_form, angle)
+      SELECT p.id, ?, ?, ?, ?, ?, ?, ?, ? FROM prospects p WHERE p.id = ? AND p.status = 'checked' AND ${MANUAL_PICK}`)
+      .bind(date, draft.subject, full, draft.model, c.email || null, c.url ? String(c.url).slice(0, 500) : null, c.form ? 1 : 0, draft.angle || null, p.id));
+    stmts.push(db.prepare(`UPDATE prospects AS p SET status='digested', updated_at=datetime('now') WHERE id=? AND status='checked' AND ${MANUAL_PICK}`).bind(p.id));
   }
   stmts.push(db.prepare("INSERT INTO runs (kind, ok, detail) VALUES (?, 1, ?)").bind(via === "digest" ? "digest" : `digest_${via}`, `${items.length} prospects: ${items.map((i) => i.p.domain).join(", ").slice(0, 600)}`));
   await db.batch(stmts);

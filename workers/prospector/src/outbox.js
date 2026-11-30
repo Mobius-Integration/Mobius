@@ -157,7 +157,7 @@ export async function autoSummary(env, now = new Date()) {
 // Is this the business we think it is? Not when its website now lives on a different domain (a merger, a
 // resold domain: smithhopen.com now opens trenam.com), and, for a law firm we'd ask to refer clients, only
 // when its name or domain says law (Overture sometimes files other businesses as "business law").
-function plausible(p) {
+export function plausible(p) {
   const site = rootOf(hostOf(p.final_url || p.website));
   if (site && site !== rootOf(p.domain)) return false;
   if (p.track === "partner" && partnerGroup(p) === "lawyer") return lawishName(p.name) || /law|legal|attorney|lawyer|esq|counsel/i.test(p.domain);
