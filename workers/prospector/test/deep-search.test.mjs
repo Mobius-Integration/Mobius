@@ -77,9 +77,9 @@ test("robots prefers the exact MobiusProspector token and falls back to wildcard
 
 test("tries lower-ranked published addresses after a null MX", async () => {
   const { hits, search } = fixture("mx-fallback.test", {
-    "/": '<p>Contact <a href="mailto:hello@mx-fallback.test">hello@mx-fallback.test</a> or info@gmail.com.</p>',
+    "/": '<p>Contact <a href="mailto:hello@mx-fallback.test">hello@mx-fallback.test</a> or mxfallback@gmail.com.</p>',
   }, (domain) => ({ Answer: [{ type: 15, data: domain === "mx-fallback.test" ? "0 ." : "10 mx.example.test." }] }));
-  assert.equal((await search()).email, "info@gmail.com");
+  assert.equal((await search()).email, "mxfallback@gmail.com");
   assert.deepEqual(hits.map((url) => new URL(url).searchParams.get("name")).filter(Boolean), ["mx-fallback.test", "gmail.com"]);
 });
 

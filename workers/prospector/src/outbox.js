@@ -18,7 +18,7 @@
 
 import { checkSite } from "../../shared/site-check.js";
 import { callAgent, validAgentUrl } from "./agent.js";
-import { PROSPECTOR_UA, findContact, emailBase, mxOk, hostOf, rootOf } from "./contacts.js";
+import { PROSPECTOR_UA, findContact, emailBase, emailSendVerdict, mxOk, hostOf, rootOf } from "./contacts.js";
 import { partnerGroup, lawishName } from "./partners.js";
 import { findingsFor, prepareOne, parseJson, PICK_COLUMNS, NOT_PARKED, footerText, esc, typeLabel, TEXT_SIGNATURE, CONTACT_ROUTE_OPEN } from "./digest.js";
 import { markProspect, matchSentCopy, whenLabel } from "./marks.js";
@@ -397,7 +397,7 @@ export async function recheckHeldSend(env, prospectId, interaction) {
     WHERE o.prospect_id=? AND o.auto_state='held' ORDER BY o.id DESC LIMIT 1`).bind(prospectId).first();
   if (!row) return;
   let reason = null;
-  const pre = await preSend(env, row, new Date());
+  const pre = await preSend(env, row, new Date(), { first: true });
   if (pre.cancel) reason = pre.cancel;
   else if (pre.defer) reason = "This business is still in a send deferral window.";
   else if (pre.hold) reason = pre.hold;
@@ -429,13 +429,19 @@ export async function recheckHeldSend(env, prospectId, interaction) {
 }
 
 // Is this email still OK to send right now? -> { ok, issues } | { hold } | { cancel } | { defer }
-async function preSend(env, row, now) {
+// `first` is true for a first email: the address hasn't been proven yet, so it also gets the free-mail checks.
+async function preSend(env, row, now, { first = false } = {}) {
   const db = env.DB;
   const email = String(row.to || "").toLowerCase();
   if (!email.includes("@")) return { hold: "There's no email address on file." };
   const dom = email.split("@")[1];
   const blocked = await db.prepare("SELECT 1 AS x FROM suppression WHERE value IN (?, ?, ?) LIMIT 1").bind(row.domain, email, dom).first();
   if (blocked) return { cancel: "They're on the do-not-contact list." };
+  if (first) {
+    const v = emailSendVerdict(email, { name: row.name, domain: row.domain });
+    if (v.reject) return { cancel: v.reject };
+    if (v.review) return { hold: v.review };
+  }
   if (restaurantHold(row.category, etParts(now).ymd)) return { defer: true };
   if (!(await mxOk(dom))) return { hold: `${dom} doesn't accept email (no mail server).` };
   if (row.track === "partner") return { ok: true, issues: [] };
@@ -463,7 +469,7 @@ async function recordFailure(env, row, kind, error) {
 
 async function sendInitial(env, st, row, now) {
   const db = env.DB;
-  const pre = await preSend(env, row, now);
+  const pre = await preSend(env, row, now, { first: true });
   if (pre.cancel) { await db.prepare("UPDATE outreach SET auto_state = 'cancelled', hold_reason = ? WHERE id = ?").bind(pre.cancel, row.oid).run(); return false; }
   if (pre.defer) {
     await db.prepare("UPDATE outreach SET send_at = ? WHERE id = ?").bind(sqlTime(nextMorning(etParts(now).ymd, row.category)), row.oid).run();
@@ -587,7 +593,8 @@ export async function outboxTick(env, { now = new Date() } = {}) {
   try { await processReplies(env, st, now); } catch (e) { console.error("prospector: reply kit failed:", e && e.message); }
   await scheduleFollowups(env, now);
   await postOutreachSummary(env, now);
-  if (st.paused) return { skipped: "paused" };
+  // The bounce check in pollEvents may have just paused sending, so read the flag again (st was read before it).
+  if (st.paused || (await autoState(env)).paused) return { skipped: "paused" };
 
   const p = etParts(now);
   const mins = p.h * 60 + p.min;

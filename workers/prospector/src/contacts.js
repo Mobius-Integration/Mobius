@@ -30,6 +30,44 @@ const ASSET = /\.(png|jpe?g|gif|svg|webp|avif|css|js|ico|bmp|tiff?|mp4|webm|woff
 const DESIGNER = /\b(design(ed)?|develop(ed|ment)|website|site|web|powered|hosted|built|created|made|marketing|managed)\s+(by|with)\b[^@]{0,80}$/i;
 const EMAIL_RE = /^[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,24}$/;
 
+// Misspelled free-mail domains and TLDs ("gmial.com", "yahoo.con"): an address like this always bounces.
+const TYPO_DOMAIN = /^(g(mial|mai|mal|amil|nail|mil|maill)|yaho|yahooo|yhoo|yaoo|hotmial|hotmai|hotmil|hotmal|outlok|outloo|iclod|icoud|aoll|aool)\.[a-z]+$|\.(con|cmo|cpm|ocm|vom|xom|comm|co\.com|nte|ner|og|ogr)$/;
+// Words in a business name that say nothing about who it is, ignored when matching a free-mail address to it.
+const NAME_FILLER = new Set(["the", "and", "inc", "llc", "co", "corp", "company", "of", "at", "by", "in", "on", "for",
+  "salon", "spa", "nails", "nail", "hair", "beauty", "studio", "studios", "dance", "yoga", "fitness", "gym", "academy",
+  "school", "center", "centre", "family", "services", "service", "group", "shop", "bar", "lounge", "boutique", "tampa", "fl"]);
+
+export const isFreeMail = (domain) => FREE_MAIL.has(String(domain || "").toLowerCase());
+export const isTypoDomain = (domain) => TYPO_DOMAIN.test(String(domain || "").toLowerCase());
+
+// Does a free-mail mailbox name plausibly belong to this business? True when the name holds a distinctive
+// word of the business name (4+ letters), the first six letters of the site's domain label, or the
+// business's initials plus more. A person's own name ("maria.lopez") can't be told from a stranger's, so
+// that counts as no match: the email goes to the founder to judge, not out automatically.
+export function freeMailMatchesBusiness(local, { name = "", domain = "" } = {}) {
+  const l = String(local || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (l.length < 3) return false;
+  const label = rootOf(String(domain || "").toLowerCase().replace(/^www\./, "")).split(".")[0].replace(/[^a-z0-9]/g, "");
+  if (label.length >= 5 && (l.includes(label.slice(0, 6)) || label.includes(l))) return true;
+  const words = String(name || "").toLowerCase().replace(/'s\b/g, "").split(/[^a-z0-9]+/).filter(Boolean);
+  if (words.some((w) => w.length >= 4 && !NAME_FILLER.has(w) && l.includes(w))) return true;
+  const initials = words.filter((w) => !["the", "and", "of", "inc", "llc"].includes(w)).map((w) => w[0]).join("");
+  return initials.length >= 3 && l.startsWith(initials);
+}
+
+// Pre-send check on an address the auto-sender is about to write to for the first time.
+// -> { ok: true } | { reject: reason } | { review: reason }
+export function emailSendVerdict(email, { name = "", domain = "" } = {}) {
+  const e = String(email || "").trim().toLowerCase();
+  const [local, dom] = e.split("@");
+  if (!local || !dom) return { reject: "There's no valid email address on file." };
+  if (isTypoDomain(dom)) return { reject: `${dom} looks like a misspelled email domain.` };
+  if (!isFreeMail(dom)) return { ok: true };
+  if (ROLE.test(local) || PLACEHOLDER_LOCAL.test(local)) return { reject: `${local}@${dom} is a placeholder, not a real mailbox.` };
+  if (!freeMailMatchesBusiness(local, { name, domain })) return { review: `The ${dom} address doesn't match the business name, so it may be old or someone else's. Check it before sending.` };
+  return { ok: true };
+}
+
 export const hostOf = (u) => {
   try { return new URL(u).hostname.toLowerCase().replace(/^www\./, ""); } catch { return ""; }
 };
@@ -171,7 +209,8 @@ export function rankedEmails(html, siteUrl, { publishedOnly = false } = {}) {
     const e = String(c.value).trim().toLowerCase().replace(/^mailto:/, "").replace(/[.,;:]+$/, "");
     if (e.length > 254 || !EMAIL_RE.test(e) || ASSET.test(e)) continue;
     const [local, dom] = e.split("@");
-    if (NEVER_LOCAL.test(local) || PLACEHOLDER_LOCAL.test(local) || JUNK_DOMAIN.test(dom)) continue;
+    if (NEVER_LOCAL.test(local) || PLACEHOLDER_LOCAL.test(local) || JUNK_DOMAIN.test(dom) || isTypoDomain(dom)) continue;
+    if (FREE_MAIL.has(dom) && ROLE.test(local)) continue; // info@gmail.com: a theme's placeholder
     if (DESIGNER.test(text.slice(Math.max(0, c.at - 160), c.at).replace(/\s+/g, " "))) continue;
     let rank = emailBase(e, siteUrl);
     if (rank < 0) continue;
