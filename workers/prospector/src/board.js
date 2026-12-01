@@ -22,7 +22,7 @@ import { esc, button, formText, typeLabel, PARTNER_NOTE, findingsFor, prepareIte
 import { composeLinks, platformOf, writeLink } from "./compose.js";
 import { hostOf } from "./contacts.js";
 import { sendToFounder } from "./mail.js";
-import { autoSummary, fillQueue, autoState, metaSet, pauseAuto } from "./outbox.js";
+import { autoSummary, fillQueue, autoState, metaSet, pauseAuto, resumeAuto } from "./outbox.js";
 import { createWriteup, writeupPdf } from "./writeup.js";
 import { PARTNER_KINDS, isLawFirm } from "./partners.js";
 import { setupDiscord, discordApi, discordSend, saveBotKey } from "./discord.js";
@@ -275,8 +275,7 @@ export async function handleOps(request, env) {
         return json(200, { ok: true, message: "Auto-send is paused. Nothing more goes out until you resume it." });
       }
       if (action === "resume") {
-        await metaSet(env.DB, "auto_paused", null);
-        await metaSet(env.DB, "auto_pause_reason", null);
+        await resumeAuto(env);
         return json(200, { ok: true, message: "Auto-send is on." });
       }
       if (action === "fill") {

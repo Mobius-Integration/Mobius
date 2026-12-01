@@ -1,5 +1,5 @@
 import { markProspect } from "./marks.js";
-import { metaSet, pauseAuto } from "./outbox.js";
+import { metaSet, pauseAuto, resumeAuto } from "./outbox.js";
 
 const API = "https://discord.com/api/v10";
 const CHANNELS = ["hq", "approvals", "replies", "outreach", "builds", "brand-studio", "office", "gallery"];
@@ -130,7 +130,7 @@ export async function handleDiscord(request, env, ctx) {
   const [, , autoAction, markAction, prospectId] = match;
   const task = async () => {
     if (autoAction === "pause") await pauseAuto(env, "Paused from Discord.");
-    else if (autoAction === "resume") { await metaSet(env.DB, "auto_paused", null); await metaSet(env.DB, "auto_pause_reason", null); }
+    else if (autoAction === "resume") await resumeAuto(env);
     else {
       const result = await markProspect(env, Number(prospectId), markAction, "discord");
       if (!result.ok) throw new Error(result.error);

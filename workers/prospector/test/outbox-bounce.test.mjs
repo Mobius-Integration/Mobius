@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { emailSendVerdict, freeMailMatchesBusiness, isTypoDomain, rankedEmails } from "../src/contacts.js";
-import { metaSet, outboxTick } from "../src/outbox.js";
+import { metaSet, outboxTick, resumeAuto } from "../src/outbox.js";
 
 function fixture(t) {
   const sqlite = new DatabaseSync(":memory:");
@@ -65,6 +65,53 @@ test("a bounce that trips the auto-pause stops the same tick from sending", asyn
   assert.equal(row("SELECT value FROM meta WHERE key = 'auto_paused'").value, "1");
   assert.deepEqual(actions, ["poll"]);
   assert.equal(row("SELECT auto_state FROM outreach WHERE id = ?", oid).auto_state, "queued");
+});
+
+// Ten automatic emails sent at `sentAt`, two of which already bounced (20%), and a poll that reports `events`.
+function bounceSetup(t, { sentAt, events }) {
+  const f = fixture(t);
+  const { sqlite } = f;
+  const addProspect = (name, status) => sqlite.prepare(
+    "INSERT INTO prospects (osm_key, domain, website, name, category, status, score) VALUES (?, ?, ?, ?, 'retail', ?, 80)",
+  ).run(name, name + ".test", "https://" + name + ".test", name, status).lastInsertRowid;
+  const addSent = (i, at, bounced) => sqlite.prepare(`INSERT INTO outreach (prospect_id, digest_date, draft_subject, draft_body, auto_state, contact_email, sent_to, sent_via, sent_at, founder_status, bounced_at)
+      VALUES (?, '2026-11-30', 's', 'b', 'sent', ?, ?, 'auto', ?, 'sent', ?)`).run(addProspect("sent" + i, "sent"), `owner@sent${i}.test`, `owner@sent${i}.test`, at, bounced ? at : null);
+  for (let i = 0; i < 10; i++) addSent(i, sentAt, i < 2);
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (url, request) => {
+    if (String(url).startsWith("http://localhost:8099")) {
+      const payload = JSON.parse(request.body);
+      if (payload.action === "poll") return Response.json({ ok: true, events });
+      return Response.json({ ok: true });
+    }
+    return new Response("<html><body>ok</body></html>", { headers: { "content-type": "text/html" } });
+  };
+  return { ...f, addSent };
+}
+
+test("after a resume, bounces from before it don't pause sending again", async (t) => {
+  const { env, row } = bounceSetup(t, { sentAt: "2026-11-30 14:00:00", events: [] });
+  await metaSet(env.DB, "agent_url", "http://localhost:8099");
+  await metaSet(env.DB, "agent_token", "fixture-token");
+  await metaSet(env.DB, "auto_paused", "1");
+  await resumeAuto(env, new Date("2026-11-30T14:30:00Z"));
+  assert.equal(row("SELECT value FROM meta WHERE key = 'auto_resumed_at'").value, "2026-11-30T14:30:00.000Z");
+  await outboxTick(env, { now: new Date("2026-11-30T15:00:00Z") });
+  assert.equal(row("SELECT value FROM meta WHERE key = 'auto_paused'"), undefined);
+});
+
+test("after a resume, new bounces still pause sending", async (t) => {
+  const { env, row, addSent } = bounceSetup(t, { sentAt: "2026-11-30 14:00:00", events: [{ type: "bounce", id: "b9", to: "owner@sent19.test", reason: "address not found" }] });
+  await metaSet(env.DB, "agent_url", "http://localhost:8099");
+  await metaSet(env.DB, "agent_token", "fixture-token");
+  await resumeAuto(env, new Date("2026-11-30T14:30:00Z"));
+  // Ten more go out after the resume; the poll reports one of them bounced (10% > 5%).
+  for (let i = 10; i < 20; i++) addSent(i, "2026-11-30 14:45:00", false);
+  const res = await outboxTick(env, { now: new Date("2026-11-30T15:00:00Z") });
+  assert.equal(res.skipped, "paused");
+  assert.equal(row("SELECT value FROM meta WHERE key = 'auto_paused'").value, "1");
+  assert.match(row("SELECT value FROM meta WHERE key = 'auto_pause_reason'").value, /^1 of the last 10 /);
 });
 
 test("typo domains are caught", () => {

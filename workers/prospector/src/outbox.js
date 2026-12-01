@@ -65,7 +65,7 @@ export function linkedBody(body, code) {
 // ---------------------------------------------------------------------------
 // State (kept in the meta table)
 
-const META_KEYS = ["agent_url", "agent_token", "auto_paused", "auto_pause_reason", "auto_first_send", "agent_cursor", "agent_status", "seen_msgs", "auto_day_block", "agent_errors"];
+const META_KEYS = ["agent_url", "agent_token", "auto_paused", "auto_pause_reason", "auto_first_send", "agent_cursor", "agent_status", "seen_msgs", "auto_day_block", "agent_errors", "auto_resumed_at"];
 
 export async function metaSet(db, key, value) {
   if (value == null) await db.prepare("DELETE FROM meta WHERE key = ?").bind(key).run();
@@ -85,6 +85,14 @@ const agentCfg = (st) => ({ url: st.agent_url, token: st.agent_token, allowLocal
 export async function pauseAuto(env, reason) {
   await metaSet(env.DB, "auto_paused", "1");
   await metaSet(env.DB, "auto_pause_reason", reason);
+}
+
+// Resume sending. The bounce check then counts only emails sent after this moment, so bounces that already
+// caused a pause don't pause it again on the next tick.
+export async function resumeAuto(env, now = new Date()) {
+  await metaSet(env.DB, "auto_paused", null);
+  await metaSet(env.DB, "auto_pause_reason", null);
+  await metaSet(env.DB, "auto_resumed_at", now.toISOString());
 }
 
 export async function notify(env, subject, lines, link, action, { email = true } = {}) {
@@ -760,11 +768,16 @@ async function handleEvent(env, e) {
 // If the first emails are bouncing, stop and tell the founder: bounces are what hurt a sender's reputation.
 async function checkBounceRate(env, now) {
   const db = env.DB;
-  const since = sqlTime(new Date(now.getTime() - 14 * 86400000));
-  const r = await db.prepare("SELECT COUNT(*) AS sent, SUM(CASE WHEN bounced_at IS NOT NULL THEN 1 ELSE 0 END) AS bounced FROM outreach WHERE sent_via = 'auto' AND sent_at >= ?").bind(since).first();
+  const st = await autoState(env);
+  // Count from the last resume when that's later than 14 days ago.
+  let from = now.getTime() - 14 * 86400000;
+  const resumed = st.auto_resumed_at ? Date.parse(st.auto_resumed_at) : NaN;
+  const afterResume = Number.isFinite(resumed) && resumed > from;
+  if (afterResume) from = resumed;
+  const since = sqlTime(new Date(from));
+  const r = await db.prepare(`SELECT COUNT(*) AS sent, SUM(CASE WHEN bounced_at IS NOT NULL THEN 1 ELSE 0 END) AS bounced FROM outreach WHERE sent_via = 'auto' AND sent_at ${afterResume ? ">" : ">="} ?`).bind(since).first();
   const sent = (r && r.sent) || 0;
   const bounced = (r && r.bounced) || 0;
-  const st = await autoState(env);
   if (!st.paused && sent >= 10 && bounced / sent > 0.05) {
     await pauseAuto(env, `${bounced} of the last ${sent} automatic emails bounced.`);
     await notify(env, "Auto-send paused: too many bounces", [`${bounced} of the last ${sent} automatic emails bounced (more than 5%).`, "Bounces hurt the mailbox's reputation, so I stopped. Resume it from the board once you've looked."]);
