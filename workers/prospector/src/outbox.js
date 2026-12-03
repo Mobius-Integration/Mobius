@@ -692,7 +692,7 @@ async function pollEvents(env, st, now) {
   const seen = new Set(parseJson(st.seen_msgs, []));
   const fresh = (res.events || []).filter((e) => e && e.id && !seen.has(e.id));
   for (const e of fresh) {
-    try { await handleEvent(env, e); } catch (err) { console.error("prospector: event failed:", err && err.message); }
+    try { await handleEvent(env, e, now); } catch (err) { console.error("prospector: event failed:", err && err.message); }
     seen.add(e.id);
   }
   await metaSet(db, "seen_msgs", JSON.stringify([...seen].slice(-300)));
@@ -715,7 +715,7 @@ export async function matchFormReply(db, from, code) {
     "ORDER BY length(p.domain) DESC, o.id DESC LIMIT 1").bind(domain, domain).first();
 }
 
-async function handleEvent(env, e) {
+async function handleEvent(env, e, now) {
   const db = env.DB;
   if (e.type === "bounce") {
     const to = String(e.to || "").toLowerCase();
@@ -724,10 +724,14 @@ async function handleEvent(env, e) {
     await db.prepare("INSERT OR IGNORE INTO suppression (value, reason) VALUES (?, 'bounced')").bind(to).run();
     if (!row) return;
     await db.batch([
-      db.prepare("UPDATE outreach SET bounced_at = COALESCE(bounced_at, datetime('now')) WHERE id = ?").bind(row.oid),
+      db.prepare("UPDATE outreach SET bounced_at = COALESCE(bounced_at, ?) WHERE id = ?").bind(sqlTime(now), row.oid),
       db.prepare("UPDATE touches SET state = 'cancelled', note = 'bounced' WHERE outreach_id = ? AND state = 'queued'").bind(row.oid),
       db.prepare("INSERT INTO events (prospect_id, action, via, detail) VALUES (?, 'bounce', 'agent', ?)").bind(row.pid, String(e.reason || "").slice(0, 200)),
     ]);
+    if (isPolicyBounce(e.reason)) {
+      await pauseAuto(env, `The mail server for ${row.name} refused our email as blocked or against its policy.`);
+      await notify(env, `Auto-send paused: ${row.name}'s mail server refused our email`, ["It said the email was blocked or against its policy, which is different from a wrong address.", "Auto-send is paused until you've looked. Resume it from the board when you're ready."]);
+    }
     return;
   }
   if (e.type !== "reply") return;
@@ -765,23 +769,48 @@ async function handleEvent(env, e) {
   if (!kit.queued) await notify(env, `Reply from ${p.name}`, [`${p.name} replied: "${snippet}"`, "Follow-ups to them are cancelled. Answer from your Gmail."], link);
 }
 
-// If the first emails are bouncing, stop and tell the founder: bounces are what hurt a sender's reputation.
+// True when a bounce reason says the receiving server refused us (spam block or policy), not that the
+// address is wrong. Enhanced code 5.7.x is the standard "security or policy" class; 5.1.x is a bad address.
+// Addresses and host names are dropped first, so "spam" or "policy" inside one doesn't count.
+// TODO: the agent (scripts/agent/Code.gs parseBounce_) skips notices that only say "blocked", and cuts the
+// reason short, so some refusals still arrive as ordinary bounces or not at all. Spam-button complaints
+// aren't reported to us at all; an angry reply is the only complaint we can see, and it pauses (above).
+export function isPolicyBounce(reason) {
+  const t = String(reason || "").replace(/\S+@\S+/g, " ").replace(/\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b/gi, " ");
+  if (/\b5\.1\.\d{1,3}\b/.test(t)) return false;
+  if (/\b5\.7\.\d{1,3}\b/.test(t)) return true;
+  return /\b(blocked|blacklist(ed)?|blocklist(ed)?|spam|policy)\b/i.test(t);
+}
+
+const BOUNCE_MIN_SENDS = 30;
+const BOUNCE_MAX_RATE = 0.08;
+const BOUNCE_MAX_24H = 4;
+
+// Stop on a pattern of bounces, never on one: they hurt a sender's reputation. Pauses when more than 8% of
+// at least 30 automatic first emails bounced, or when 4 or more bounces came in within 24 hours.
 async function checkBounceRate(env, now) {
   const db = env.DB;
   const st = await autoState(env);
+  if (st.paused) return;
   // Count from the last resume when that's later than 14 days ago.
   let from = now.getTime() - 14 * 86400000;
   const resumed = st.auto_resumed_at ? Date.parse(st.auto_resumed_at) : NaN;
   const afterResume = Number.isFinite(resumed) && resumed > from;
   if (afterResume) from = resumed;
-  const since = sqlTime(new Date(from));
-  const r = await db.prepare(`SELECT COUNT(*) AS sent, SUM(CASE WHEN bounced_at IS NOT NULL THEN 1 ELSE 0 END) AS bounced FROM outreach WHERE sent_via = 'auto' AND sent_at ${afterResume ? ">" : ">="} ?`).bind(since).first();
+  const op = afterResume ? ">" : ">=";
+  const r = await db.prepare(`SELECT COUNT(*) AS sent, SUM(CASE WHEN bounced_at IS NOT NULL THEN 1 ELSE 0 END) AS bounced FROM outreach WHERE sent_via = 'auto' AND sent_at ${op} ?`).bind(sqlTime(new Date(from))).first();
   const sent = (r && r.sent) || 0;
   const bounced = (r && r.bounced) || 0;
-  if (!st.paused && sent >= 10 && bounced / sent > 0.05) {
-    await pauseAuto(env, `${bounced} of the last ${sent} automatic emails bounced.`);
-    await notify(env, "Auto-send paused: too many bounces", [`${bounced} of the last ${sent} automatic emails bounced (more than 5%).`, "Bounces hurt the mailbox's reputation, so I stopped. Resume it from the board once you've looked."]);
-  }
+  // Counted by when the bounce came in, so a late bounce for an email sent before the resume still counts.
+  const dayFrom = sqlTime(new Date(Math.max(from, now.getTime() - 86400000)));
+  const d = await db.prepare("SELECT COUNT(*) AS n FROM outreach WHERE sent_via = 'auto' AND bounced_at > ?").bind(dayFrom).first();
+  const inDay = (d && d.n) || 0;
+  let why = null;
+  if (inDay >= BOUNCE_MAX_24H) why = `${inDay} automatic emails bounced within 24 hours.`;
+  else if (sent >= BOUNCE_MIN_SENDS && bounced / sent > BOUNCE_MAX_RATE) why = `${bounced} of the last ${sent} automatic emails bounced (more than 8%).`;
+  if (!why) return;
+  await pauseAuto(env, why);
+  await notify(env, "Auto-send paused: too many bounces", [why, "Bounces hurt the mailbox's reputation, so I stopped. Resume it from the board once you've looked."]);
 }
 
 // ---------------------------------------------------------------------------
