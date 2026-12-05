@@ -601,7 +601,7 @@ function autoPanel(s, formsPaused, id) {
   if (s.held) bits.push(`<strong>${s.held}</strong> held for you`);
   return `<section class="panel" aria-labelledby="${id}"><h2 id="${id}">Auto-send <span class="pill ${s.paused ? "off" : "on"}">${s.paused ? "Paused" : "On"}</span></h2>
 <p class="stats">${bits.join(" · ")}</p>
-${s.paused && s.reason ? `<p class="note">${esc(s.reason)}</p>` : ""}
+${s.paused && s.reason ? `<p class="note">${esc(s.reason)}</p>` : ""}${!s.paused && s.slowed ? `<p class="note">Slowed down today after a run of bounces: half as many first emails. Back to normal tomorrow, nothing for you to do.</p>` : ""}
 <div class="row">${s.paused
     ? `<button type="button" class="btn primary" data-auto-act="resume">Resume auto-send</button>`
     : `<button type="button" class="btn" data-auto-act="pause">Pause auto-send</button><button type="button" class="btn" data-auto-act="fill">Top up the queue</button>`}${formsButton}</div>

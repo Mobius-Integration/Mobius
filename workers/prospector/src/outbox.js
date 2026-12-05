@@ -65,7 +65,7 @@ export function linkedBody(body, code) {
 // ---------------------------------------------------------------------------
 // State (kept in the meta table)
 
-const META_KEYS = ["agent_url", "agent_token", "auto_paused", "auto_pause_reason", "auto_first_send", "agent_cursor", "agent_status", "seen_msgs", "auto_day_block", "agent_errors", "auto_resumed_at"];
+const META_KEYS = ["agent_url", "agent_token", "auto_paused", "auto_pause_reason", "auto_first_send", "agent_cursor", "agent_status", "seen_msgs", "auto_day_block", "agent_errors", "auto_resumed_at", "auto_slow_until", "auto_slow_at"];
 
 export async function metaSet(db, key, value) {
   if (value == null) await db.prepare("DELETE FROM meta WHERE key = ?").bind(key).run();
@@ -77,8 +77,19 @@ export async function autoState(env) {
   const m = Object.fromEntries((results || []).map((r) => [r.key, r.value]));
   const allowLocal = env.AGENT_ALLOW_LOCAL === "true";
   const connected = !!(m.agent_url && m.agent_token && validAgentUrl(m.agent_url, allowLocal));
-  return { ...m, connected, paused: m.auto_paused === "1", running: connected && m.auto_paused !== "1", allowLocal };
+  const paused = m.auto_paused === "1" && !isBounceRatePause(m.auto_pause_reason);
+  return { ...m, connected, paused, running: connected && !paused, allowLocal };
 }
+
+// Bounces no longer pause sending (they slow it down for the day instead), so a pause left over from the old
+// bounce-rate check doesn't count. A manual pause, a blocked/policy bounce or an upset reply still stops it.
+export function isBounceRatePause(reason) {
+  return /\bof the last \d+ automatic emails bounced\b|^\d+ automatic emails bounced within 24 hours\b/i.test(String(reason || ""));
+}
+
+// After a run of bounces, first emails get half the daily cap until the end of that day (Eastern).
+export const slowedOn = (st, ymd) => !!st.auto_slow_until && st.auto_slow_until === ymd;
+export const slowCap = (cap) => Math.max(1, Math.floor(cap / 2));
 
 const agentCfg = (st) => ({ url: st.agent_url, token: st.agent_token, allowLocal: st.allowLocal });
 
@@ -87,8 +98,7 @@ export async function pauseAuto(env, reason) {
   await metaSet(env.DB, "auto_pause_reason", reason);
 }
 
-// Resume sending. The bounce check then counts only emails sent after this moment, so bounces that already
-// caused a pause don't pause it again on the next tick.
+// Resume sending. The bounce check then counts only emails sent after this moment.
 export async function resumeAuto(env, now = new Date()) {
   await metaSet(env.DB, "auto_paused", null);
   await metaSet(env.DB, "auto_pause_reason", null);
@@ -159,8 +169,8 @@ export async function autoSummary(env, now = new Date()) {
   ]);
   const first = (r) => (r.results && r.results[0]) || {};
   return {
-    connected: st.connected, paused: st.paused, reason: st.auto_pause_reason || "",
-    ymd, isToday: ymd === today.ymd, cap: dailyCap(env, st.auto_first_send, ymd),
+    connected: st.connected, paused: st.paused, reason: st.paused ? st.auto_pause_reason || "" : "",
+    ymd, isToday: ymd === today.ymd, cap: dailyCap(env, st.auto_first_send, ymd), slowed: slowedOn(st, ymd),
     sent: counts.sentInitial + counts.sentFollow, queued: first(row[0]).queued || 0, next: first(row[0]).next || null,
     held: first(row[1]).n || 0, followUps: first(row[2]).n || 0,
   };
@@ -254,7 +264,8 @@ export async function fillQueue(env, { now = new Date(), maxScan = 60, rand = Ma
   if (!(isSendDay(ymd) && now.getTime() + 60 * 60000 < todayEnd.getTime())) ymd = nextSendDay(ymd);
   const cap = dailyCap(env, st.auto_first_send, ymd);
   const counts = await dayCounts(db, ymd);
-  const room = cap - counts.sentInitial - counts.sentFollow - counts.queuedInitial - counts.followDue;
+  let room = cap - counts.sentInitial - counts.sentFollow - counts.queuedInitial - counts.followDue;
+  if (slowedOn(st, ymd)) room = Math.min(room, slowCap(cap) - counts.sentInitial - counts.queuedInitial);
   if (room <= 0) return { queued: 0, ymd, cap, reason: "full" };
 
   const start = ymd === today.ymd ? new Date(Math.max(etToUtc(ymd, 9, 30).getTime(), now.getTime() + 60 * 60000)) : etToUtc(ymd, 9, 30);
@@ -601,7 +612,7 @@ export async function outboxTick(env, { now = new Date() } = {}) {
   try { await processReplies(env, st, now); } catch (e) { console.error("prospector: reply kit failed:", e && e.message); }
   await scheduleFollowups(env, now);
   await postOutreachSummary(env, now);
-  // The bounce check in pollEvents may have just paused sending, so read the flag again (st was read before it).
+  // A blocked/policy bounce or an upset reply in pollEvents may have just paused sending, so read the flag again.
   if (st.paused || (await autoState(env)).paused) return { skipped: "paused" };
 
   const p = etParts(now);
@@ -609,8 +620,12 @@ export async function outboxTick(env, { now = new Date() } = {}) {
   if (!isSendDay(p.ymd) || mins < WINDOW.start || mins > WINDOW.end) return { skipped: "outside the sending window" };
   if (st.auto_day_block === p.ymd) return { skipped: "the agent's daily limit was reached" };
   const counts = await dayCounts(db, p.ymd);
-  const capLeft = dailyCap(env, st.auto_first_send, p.ymd) - (counts.sentInitial + counts.sentFollow);
+  const cap = dailyCap(env, st.auto_first_send, p.ymd);
+  const capLeft = cap - (counts.sentInitial + counts.sentFollow);
   if (capLeft <= 0) return { skipped: "daily cap reached" };
+  // A bounce slowdown may have started in pollEvents this tick, so read it again too.
+  const slowed = slowedOn(await autoState(env), p.ymd);
+  const firstLeft = slowed ? slowCap(cap) - counts.sentInitial : Infinity;
   const max = Math.min(SENDS_PER_TICK, capLeft);
   const sent = [];
 
@@ -628,6 +643,7 @@ export async function outboxTick(env, { now = new Date() } = {}) {
     if (await sendTouch(env, st, row, now)) sent.push({ sent: "followup", name: row.name });
   }
   if (sent.length >= max) return { ...sent[0], all: sent };
+  if (firstLeft <= 0) return sent.length ? { ...sent[0], all: sent } : { skipped: "slowed down for bounces today" };
   const initials = await db.prepare(
     `SELECT o.id AS oid, o.prospect_id, o.link_code, o.draft_subject, o.draft_body, o.quoted, o.attempts, o.contact_email AS "to",
             p.domain, p.website, p.name, p.category, p.track, p.kind
@@ -635,9 +651,10 @@ export async function outboxTick(env, { now = new Date() } = {}) {
       WHERE o.auto_state = 'queued' AND o.send_at <= ? AND p.status = 'digested'
       ORDER BY o.send_at, o.id LIMIT 3`,
   ).bind(nowS).all();
+  let firsts = 0;
   for (const row of initials.results || []) {
-    if (sent.length >= max) break;
-    if (await sendInitial(env, st, row, now)) sent.push({ sent: "initial", name: row.name });
+    if (sent.length >= max || firsts >= firstLeft) break;
+    if (await sendInitial(env, st, row, now)) { sent.push({ sent: "initial", name: row.name }); firsts++; }
   }
   return sent.length ? { ...sent[0], all: sent } : { sent: null };
 }
@@ -730,7 +747,9 @@ async function handleEvent(env, e, now) {
     ]);
     if (isPolicyBounce(e.reason)) {
       await pauseAuto(env, `The mail server for ${row.name} refused our email as blocked or against its policy.`);
-      await notify(env, `Auto-send paused: ${row.name}'s mail server refused our email`, ["It said the email was blocked or against its policy, which is different from a wrong address.", "Auto-send is paused until you've looked. Resume it from the board when you're ready."]);
+      await notify(env, `Auto-send paused: ${row.name}'s mail server refused our email`, ["Their mail server said our email was blocked or against its policy. That's a problem with how our mail is seen, not a wrong address.", "This one needs you: auto-send stays paused until you've looked. Resume it from the board when you're ready."]);
+    } else {
+      await outreachNote(env, `Bounced: ${row.name} (address skipped, nothing to do)`);
     }
     return;
   }
@@ -786,17 +805,28 @@ const BOUNCE_MIN_SENDS = 30;
 const BOUNCE_MAX_RATE = 0.08;
 const BOUNCE_MAX_24H = 4;
 
-// Stop on a pattern of bounces, never on one: they hurt a sender's reputation. Pauses when more than 8% of
-// at least 30 automatic first emails bounced, or when 4 or more bounces came in within 24 hours.
+// A plain Discord line in #outreach, with no buttons: something that happened and needs nothing from the founder.
+async function outreachNote(env, content) {
+  try {
+    const { discordSend } = await import("./discord.js");
+    await discordSend(env, "outreach", { content: content.slice(0, 1900) });
+  } catch (e) {
+    console.error("prospector: outreach note failed:", e && e.message);
+  }
+}
+
+// Bounces never pause sending; a pattern of them slows it down for the rest of the day (Eastern), since they
+// hurt a sender's reputation. Slows when more than 8% of at least 30 automatic first emails bounced, or when
+// 4 or more bounces came in within 24 hours, counted since the last resume or slowdown (up to 14 days).
 async function checkBounceRate(env, now) {
   const db = env.DB;
   const st = await autoState(env);
-  if (st.paused) return;
-  // Count from the last resume when that's later than 14 days ago.
+  const today = etParts(now).ymd;
+  if (st.paused || slowedOn(st, today)) return;
   let from = now.getTime() - 14 * 86400000;
-  const resumed = st.auto_resumed_at ? Date.parse(st.auto_resumed_at) : NaN;
-  const afterResume = Number.isFinite(resumed) && resumed > from;
-  if (afterResume) from = resumed;
+  const since = Math.max(...[st.auto_resumed_at, st.auto_slow_at].map((v) => (v ? Date.parse(v) : NaN)).filter(Number.isFinite), -Infinity);
+  const afterResume = since > from;
+  if (afterResume) from = since;
   const op = afterResume ? ">" : ">=";
   const r = await db.prepare(`SELECT COUNT(*) AS sent, SUM(CASE WHEN bounced_at IS NOT NULL THEN 1 ELSE 0 END) AS bounced FROM outreach WHERE sent_via = 'auto' AND sent_at ${op} ?`).bind(sqlTime(new Date(from))).first();
   const sent = (r && r.sent) || 0;
@@ -805,12 +835,13 @@ async function checkBounceRate(env, now) {
   const dayFrom = sqlTime(new Date(Math.max(from, now.getTime() - 86400000)));
   const d = await db.prepare("SELECT COUNT(*) AS n FROM outreach WHERE sent_via = 'auto' AND bounced_at > ?").bind(dayFrom).first();
   const inDay = (d && d.n) || 0;
-  let why = null;
-  if (inDay >= BOUNCE_MAX_24H) why = `${inDay} automatic emails bounced within 24 hours.`;
-  else if (sent >= BOUNCE_MIN_SENDS && bounced / sent > BOUNCE_MAX_RATE) why = `${bounced} of the last ${sent} automatic emails bounced (more than 8%).`;
-  if (!why) return;
-  await pauseAuto(env, why);
-  await notify(env, "Auto-send paused: too many bounces", [why, "Bounces hurt the mailbox's reputation, so I stopped. Resume it from the board once you've looked."]);
+  let n = 0;
+  if (inDay >= BOUNCE_MAX_24H) n = inDay;
+  else if (sent >= BOUNCE_MIN_SENDS && bounced / sent > BOUNCE_MAX_RATE) n = bounced;
+  if (!n) return;
+  await metaSet(db, "auto_slow_until", today);
+  await metaSet(db, "auto_slow_at", now.toISOString());
+  await outreachNote(env, `Slowing down today: ${n} bounces. Back to normal tomorrow, nothing for you to do.`);
 }
 
 // ---------------------------------------------------------------------------

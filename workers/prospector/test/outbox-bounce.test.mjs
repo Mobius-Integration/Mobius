@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { emailSendVerdict, freeMailMatchesBusiness, isTypoDomain, rankedEmails } from "../src/contacts.js";
-import { isPolicyBounce, metaSet, outboxTick, resumeAuto } from "../src/outbox.js";
+import { autoState, autoSummary, isBounceRatePause, isPolicyBounce, metaSet, outboxTick, pauseAuto, resumeAuto, slowCap } from "../src/outbox.js";
 
 function fixture(t) {
   const sqlite = new DatabaseSync(":memory:");
@@ -29,7 +29,7 @@ function fixture(t) {
   return { env, sqlite, row };
 }
 
-test("a bounce pattern that trips the auto-pause stops the same tick from sending", async (t) => {
+test("a bounce pattern slows the day down instead of pausing", async (t) => {
   const { env, sqlite, row } = fixture(t);
   await metaSet(env.DB, "agent_url", "http://localhost:8099");
   await metaSet(env.DB, "agent_token", "fixture-token");
@@ -61,8 +61,9 @@ test("a bounce pattern that trips the auto-pause stops the same tick from sendin
   };
 
   const res = await outboxTick(env, { now });
-  assert.equal(res.skipped, "paused");
-  assert.equal(row("SELECT value FROM meta WHERE key = 'auto_paused'").value, "1");
+  assert.notEqual(res.skipped, "paused");
+  assert.equal(row("SELECT value FROM meta WHERE key = 'auto_paused'"), undefined);
+  assert.equal(row("SELECT value FROM meta WHERE key = 'auto_slow_until'").value, "2026-11-30");
   assert.deepEqual(actions, ["poll"]);
   assert.equal(row("SELECT auto_state FROM outreach WHERE id = ?", oid).auto_state, "queued");
 });
@@ -112,33 +113,104 @@ async function tick(f, { now = "2026-11-30T15:00:00Z", resumedAt } = {}) {
   return f.row("SELECT value FROM meta WHERE key = 'auto_paused'")?.value === "1";
 }
 const why = (f) => f.row("SELECT value FROM meta WHERE key = 'auto_pause_reason'")?.value;
+const slowed = (f) => f.row("SELECT value FROM meta WHERE key = 'auto_slow_until'")?.value === "2026-11-30";
 
-test("after a resume, new bounces still pause sending", async (t) => {
+test("after a resume, new bounces slow sending down, never pause it", async (t) => {
   const f = bounceSetup(t, { sentAt: "2026-11-30 14:00:00", events: [10, 11, 12].map((i) => bounce(i)) });
   for (let i = 10; i < 40; i++) f.addSent(i, "2026-11-30 14:45:00", false);
-  assert.equal(await tick(f, { resumedAt: "2026-11-30T14:30:00Z" }), true);
-  assert.match(why(f), /^3 of the last 30 /);
+  assert.equal(await tick(f, { resumedAt: "2026-11-30T14:30:00Z" }), false);
+  assert.equal(slowed(f), true);
 });
 
-test("2 bounces in 26 sends doesn't pause", async (t) => {
+test("2 bounces in 26 sends neither pauses nor slows", async (t) => {
   const f = bounceSetup(t, { sentAt: "2026-11-30 14:00:00", events: [bounce(5)], total: 26, bounced: 1 });
   assert.equal(await tick(f), false);
+  assert.equal(slowed(f), false);
 });
 
-test("3 bounces in 30 sends (10%) pauses, 3 in 29 doesn't, 2 in 30 doesn't", async (t) => {
-  const run = (total, bounced) => tick(bounceSetup(t, { sentAt: "2026-11-30 14:00:00", events: [], total, bounced }));
+test("3 bounces in 30 sends (10%) slows, 3 in 29 doesn't, 2 in 30 doesn't; none pause", async (t) => {
+  const run = async (total, bounced) => {
+    const f = bounceSetup(t, { sentAt: "2026-11-30 14:00:00", events: [], total, bounced });
+    assert.equal(await tick(f), false);
+    return slowed(f);
+  };
   assert.equal(await run(30, 3), true);
   assert.equal(await run(29, 3), false);
   assert.equal(await run(30, 2), false);
 });
 
-test("4 bounces within 24 hours pauses even at low volume; spread over more it doesn't", async (t) => {
+test("4 bounces within 24 hours slows even at low volume; spread over more it doesn't", async (t) => {
   const four = [0, 1, 2, 3].map((i) => bounce(i));
   const f = bounceSetup(t, { sentAt: "2026-11-30 14:00:00", events: four, total: 6, bounced: 0 });
-  assert.equal(await tick(f), true);
-  assert.match(why(f), /^4 automatic emails bounced within 24 hours/);
+  assert.equal(await tick(f), false);
+  assert.equal(slowed(f), true);
   const g = bounceSetup(t, { sentAt: "2026-11-29 14:00:00", events: [bounce(5)], total: 10, bounced: 3 });
   assert.equal(await tick(g), false);
+  assert.equal(slowed(g), false);
+});
+
+test("a slowed day gives first emails half the cap", async (t) => {
+  assert.equal(slowCap(8), 4);
+  assert.equal(slowCap(1), 1);
+  // Four first emails already went out today (half of the starting cap of 8) and one more is due.
+  const run = async (slow) => {
+    const f = bounceSetup(t, { sentAt: "2026-11-30 14:40:00", events: [], total: 4, bounced: 0 });
+    const pid = f.sqlite.prepare("INSERT INTO prospects (osm_key, domain, website, name, category, status, score) VALUES ('q', 'q.test', 'https://q.test', 'q', 'retail', 'digested', 80)").run().lastInsertRowid;
+    f.sqlite.prepare(`INSERT INTO outreach (prospect_id, digest_date, draft_subject, draft_body, auto_state, send_at, contact_email)
+      VALUES (?, '2026-11-30', 's', 'b', 'queued', '2026-11-30 14:50:00', 'info@q.test')`).run(pid);
+    if (slow) await metaSet(f.env.DB, "auto_slow_until", "2026-11-30");
+    await metaSet(f.env.DB, "agent_url", "http://localhost:8099");
+    await metaSet(f.env.DB, "agent_token", "fixture-token");
+    const res = await outboxTick(f.env, { now: new Date("2026-11-30T15:00:00Z") });
+    const sum = await autoSummary(f.env, new Date("2026-11-30T15:00:00Z"));
+    return { res, sum };
+  };
+  const slow = await run(true);
+  assert.equal(slow.res.skipped, "slowed down for bounces today");
+  assert.equal(slow.sum.slowed, true);
+  const normal = await run(false);
+  assert.notEqual(normal.res.skipped, "slowed down for bounces today");
+  assert.equal(normal.sum.slowed, false);
+});
+
+test("the slowdown resets by itself the next day and old bounces don't slow it again", async (t) => {
+  const f = bounceSetup(t, { sentAt: "2026-11-30 14:00:00", events: [0, 1, 2, 3].map((i) => bounce(i)), total: 6, bounced: 0 });
+  await tick(f);
+  assert.equal(slowed(f), true);
+  assert.equal((await autoSummary(f.env, new Date("2026-11-30T16:00:00Z"))).slowed, true);
+  f.env.DB.prepare("DELETE FROM meta WHERE key = 'seen_msgs'").run();
+  await tick(f, { now: "2026-12-01T15:00:00Z" });
+  assert.equal(f.row("SELECT value FROM meta WHERE key = 'auto_slow_until'").value, "2026-11-30");
+  assert.equal((await autoSummary(f.env, new Date("2026-12-01T15:00:00Z"))).slowed, false);
+  assert.equal(await tick(f, { now: "2026-12-01T15:15:00Z" }), false);
+});
+
+test("a manual pause still stops sending", async (t) => {
+  const f = bounceSetup(t, { sentAt: "2026-11-30 14:00:00", events: [], total: 2, bounced: 0 });
+  await metaSet(f.env.DB, "agent_url", "http://localhost:8099");
+  await metaSet(f.env.DB, "agent_token", "fixture-token");
+  await pauseAuto(f.env, "Paused from your board.");
+  const res = await outboxTick(f.env, { now: new Date("2026-11-30T15:00:00Z") });
+  assert.equal(res.skipped, "paused");
+  assert.equal((await autoState(f.env)).paused, true);
+});
+
+test("a pause left by the old bounce-rate check is ignored; other pauses aren't", async (t) => {
+  for (const reason of ["3 of the last 30 automatic emails bounced (more than 8%).", "4 automatic emails bounced within 24 hours."]) {
+    assert.ok(isBounceRatePause(reason), reason);
+    const f = bounceSetup(t, { sentAt: "2026-11-30 14:00:00", events: [], total: 2, bounced: 0 });
+    await metaSet(f.env.DB, "agent_url", "http://localhost:8099");
+    await metaSet(f.env.DB, "agent_token", "fixture-token");
+    await metaSet(f.env.DB, "auto_paused", "1");
+    await metaSet(f.env.DB, "auto_pause_reason", reason);
+    const st = await autoState(f.env);
+    assert.equal(st.paused, false);
+    assert.equal(st.running, true);
+    assert.notEqual((await outboxTick(f.env, { now: new Date("2026-11-30T15:00:00Z") })).skipped, "paused");
+  }
+  for (const reason of ["Paused from your board.", "Paused from Discord.", "The mail server for X refused our email as blocked or against its policy.", "A reply from X sounded upset.", "An email meant for X didn't go to them.", ""]) {
+    assert.ok(!isBounceRatePause(reason), reason);
+  }
 });
 
 test("a single bounce suppresses the address and doesn't pause", async (t) => {
