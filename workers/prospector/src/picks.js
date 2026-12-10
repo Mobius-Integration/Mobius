@@ -128,7 +128,7 @@ async function previousDayCounts(db, ymd) {
   const [initial, follows, reply, bounce, clicked, forms] = await Promise.all([
     db.prepare("SELECT p.name,p.id FROM outreach o JOIN prospects p ON p.id=o.prospect_id WHERE o.sent_via='auto' AND o.sent_at>=? AND o.sent_at<?").bind(from,to).all(),
     db.prepare("SELECT p.name,p.id,t.n FROM touches t JOIN outreach o ON o.id=t.outreach_id JOIN prospects p ON p.id=t.prospect_id WHERE t.state='sent' AND t.sent_at>=? AND t.sent_at<?").bind(from,to).all(),
-    db.prepare("SELECT COUNT(*) AS n FROM replies WHERE received_at>=? AND received_at<?").bind(from,to).first(),
+    db.prepare("SELECT COUNT(*) AS n FROM replies WHERE received_at>=? AND received_at<? AND COALESCE(intent,'')<>'auto_reply'").bind(from,to).first(),
     db.prepare("SELECT COUNT(*) AS n FROM outreach WHERE bounced_at>=? AND bounced_at<?").bind(from,to).first(),
     db.prepare("SELECT DISTINCT p.name FROM clicks k JOIN prospects p ON p.id=k.prospect_id WHERE k.likely_bot=0 AND k.clicked_at>=? AND k.clicked_at<? ORDER BY p.name").bind(from,to).all(),
     formActivityLine(db, from, sqlTime(etToUtc(ymd, 0))),

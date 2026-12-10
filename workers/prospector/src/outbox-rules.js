@@ -226,11 +226,46 @@ export function stripQuoted(text) {
   return out.join("\n").trim();
 }
 
-// -> "auto" (an out-of-office or similar, ignored), "angry" (pause everything and tell the founder),
+// Away messages (out of office, vacation, leave): logged, never answered.
+const AWAY_RE = /\b(out of (the )?office|i am (currently )?(away|out)|i'?m (currently )?(away|out of)|on (vacation|holiday|leave|maternity leave|paternity leave|pto)|annual leave|limited access to (my )?e-?mail|away from (my|the) (desk|office|computer)|(will|i'?ll) (be )?(back|returning|return) (on|in|after|monday|tuesday|wednesday|thursday|friday)|undeliverable)\b/i;
+// "We got your message" autoresponders. Each match is one signal; see autoReplyKind.
+const ACK_RES = [
+  /\b(we'?ve|we have|we) (received|got) your (message|e-?mail|inquiry|enquiry|request|note|submission)\b/i,
+  /\b(your|this) (message|e-?mail|inquiry|enquiry|request|submission) has been received\b/i,
+  /\bthank(s| you) for (contacting|reaching out|emailing|writing to|your (message|e-?mail|inquiry|enquiry))\b/i,
+  /\bthis is an? (automated|automatic|auto-generated) (response|reply|message|confirmation|e-?mail)\b/i,
+  /\b(do not|don'?t|please do not) reply to this (message|e-?mail)\b|\bthis (inbox|mailbox) is not monitored\b/i,
+  /\b(we|our team|someone|a member of our team|one of our team members)( will|'ll) (get back|respond|reply|be in touch|follow up|contact you|review (it|your))/i,
+  /\bplease allow (up to )?\d+ (business )?(hours|days)\b|\bwithin (24|48|72) (business )?hours\b/i,
+];
+const ACK_SUBJECT = /^\s*(we('ve| have)? received your|thank(s| you) for (contacting|reaching out|your (message|e-?mail|inquiry))|(your )?(message|request|inquiry) (has been )?received)/i;
+const BULK_HEADER = /^precedence:\s*(bulk|junk|list)\b/im;
+const norm = (s) => String(s || "").replace(/[’‘]/g, "'");
+
+// Is this an automatic reply, and which kind?
+//   "away": out of office, vacation, or flagged automatic with nothing to answer. Logged only.
+//   "ack":  a "we received your message" autoresponder. Logged, and the reply kit drafts a light reply.
+//   null:   a person wrote it.
+// auto: the agent saw Auto-Submitted / X-Autoreply / X-Autorespond / Precedence: auto_reply.
+// headers: raw header lines from the agent; Precedence: bulk only counts alongside "we got it" wording.
+export function autoReplyKind({ subject = "", text = "", auto = false, headers = "" }) {
+  subject = norm(subject);
+  const body = norm(stripQuoted(text)).slice(0, 1500);
+  const all = subject + "\n" + body;
+  const ackSignals = ACK_RES.filter((re) => re.test(all)).length;
+  const bulk = BULK_HEADER.test(String(headers || ""));
+  const autoish = auto || AUTO_SUBJECT.test(subject) || (AUTO_TEXT.test(body.slice(0, 250)) && body.length < 400);
+  if (AWAY_RE.test(all) && (autoish || ackSignals || bulk)) return "away";
+  if (ACK_SUBJECT.test(subject) || ackSignals >= 2 || ((autoish || bulk) && ackSignals >= 1)) return "ack";
+  if (autoish) return "away";
+  return null;
+}
+
+// -> "auto" (an automatic reply; see autoReplyKind), "angry" (pause everything and tell the founder),
 // "stop" (a request to stop or a polite no: suppress them), or "reply" (a person wrote back).
-export function classifyReply({ subject = "", text = "", auto = false }) {
+export function classifyReply({ subject = "", text = "", auto = false, headers = "" }) {
   const body = stripQuoted(text).slice(0, 500);
-  if (auto || AUTO_SUBJECT.test(subject) || (AUTO_TEXT.test(body.slice(0, 250)) && body.length < 400)) return "auto";
+  if (autoReplyKind({ subject, text, auto, headers })) return "auto";
   if (ANGRY_RE.test(body)) return "angry";
   if (STOP_RE.test(body) && body.split(/\s+/).length < 60) return "stop";
   return "reply";

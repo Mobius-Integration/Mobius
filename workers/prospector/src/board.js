@@ -499,9 +499,11 @@ const REPLY_STATE = {
 function replyBlock(r, rep, env) {
   if (!rep) return "";
   const text = String(rep.text || "").replace(/\s+/g, " ").trim().slice(0, 240);
-  const state = rep.state === "failed" ? `I couldn't prepare a draft answer (${rep.note || "an error"}). Answer from your Gmail.` : REPLY_STATE[rep.state] || "";
+  const auto = rep.intent === "auto_reply";
+  let state = rep.state === "failed" ? `I couldn't prepare a draft answer (${rep.note || "an error"}). Answer from your Gmail.` : REPLY_STATE[rep.state] || "";
+  if (auto) state = (rep.state === "drafted" ? "That was their auto-reply, not a person. A witty draft is waiting in that Gmail thread if you want to send it." : "That was their auto-reply, not a person.") + " Follow-ups still go out as planned.";
   const gmail = rep.thread_id ? `https://mail.google.com/mail/?authuser=${encodeURIComponent(env.FOUNDER_FROM || "")}#all/${encodeURIComponent(rep.thread_id)}` : "";
-  return `<div class="reply"><p><strong>They wrote:</strong> “${esc(text)}”</p>${state ? `<p class="muted">${esc(state)}</p>` : ""}${gmail ? `<div class="row"><a class="btn primary" href="${esc(gmail)}" target="_blank" rel="noopener noreferrer">Open in Gmail</a></div>` : ""}</div>`;
+  return `<div class="reply"><p><strong>${auto ? "Their auto-reply" : "They wrote"}:</strong> “${esc(text)}”</p>${state ? `<p class="muted">${esc(state)}</p>` : ""}${gmail ? `<div class="row"><a class="btn primary" href="${esc(gmail)}" target="_blank" rel="noopener noreferrer">Open in Gmail</a></div>` : ""}</div>`;
 }
 
 function writeupRow(r, wid, base) {

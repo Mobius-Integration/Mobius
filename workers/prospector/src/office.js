@@ -114,7 +114,7 @@ export async function postEveningSummary(env,now=new Date()) {
  const [first,touch,reply,bounce,clicks,site,forms]=await Promise.all([
   env.DB.prepare("SELECT COUNT(*) AS n FROM outreach WHERE sent_via='auto' AND sent_at>=? AND sent_at<?").bind(from,to).first(),
   env.DB.prepare("SELECT COUNT(*) AS n FROM touches WHERE state='sent' AND sent_at>=? AND sent_at<?").bind(from,to).first(),
-  env.DB.prepare("SELECT COUNT(*) AS n FROM replies WHERE received_at>=? AND received_at<?").bind(from,to).first(),
+  env.DB.prepare("SELECT COUNT(*) AS n FROM replies WHERE received_at>=? AND received_at<? AND COALESCE(intent,'')<>'auto_reply'").bind(from,to).first(),
   env.DB.prepare("SELECT COUNT(*) AS n FROM outreach WHERE bounced_at IS NOT NULL AND bounced_at>=? AND bounced_at<?").bind(from,to).first(),
   env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE likely_bot=0 AND clicked_at>=? AND clicked_at<?").bind(from,to).first(),
   siteTrafficTotals(env.DB,from,to).catch(()=>null),

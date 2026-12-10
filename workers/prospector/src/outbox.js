@@ -22,11 +22,11 @@ import { PROSPECTOR_UA, findContact, emailBase, emailSendVerdict, mxOk, hostOf, 
 import { partnerGroup, lawishName } from "./partners.js";
 import { findingsFor, prepareOne, parseJson, PICK_COLUMNS, NOT_PARKED, footerText, esc, typeLabel, TEXT_SIGNATURE, CONTACT_ROUTE_OPEN } from "./digest.js";
 import { markProspect, matchSentCopy, whenLabel } from "./marks.js";
-import { recordReply, processReplies } from "./replykit.js";
+import { recordReply, recordAutoReply, processReplies } from "./replykit.js";
 import { verifyInBrowser } from "./writeup.js";
 import {
   etParts, etToUtc, addDays, sqlTime, parseSql, isSendDay, nextSendDay, WINDOW, dailyCap, planSlots, restaurantHold,
-  familiesOf, followupBody, isBusywork,classifyReply, lastSlotMinutes, SENDS_PER_TICK, emailRank,
+  familiesOf, followupBody, isBusywork, classifyReply, autoReplyKind, lastSlotMinutes, SENDS_PER_TICK, emailRank,
 } from "./outbox-rules.js";
 import { possessive } from "./names.js";
 
@@ -673,7 +673,7 @@ export async function postOutreachSummary(env, now = new Date()) {
   const [initial, follows, reply, bounce, queued, nextTouches, queuedFollowups, clicked] = await Promise.all([
     db.prepare("SELECT p.name,p.id FROM outreach o JOIN prospects p ON p.id=o.prospect_id WHERE o.sent_via='auto' AND o.sent_at>=? AND o.sent_at<?").bind(from,to).all(),
     db.prepare("SELECT p.name,p.id,t.n FROM touches t JOIN outreach o ON o.id=t.outreach_id JOIN prospects p ON p.id=t.prospect_id WHERE t.state='sent' AND t.sent_at>=? AND t.sent_at<?").bind(from,to).all(),
-    db.prepare("SELECT COUNT(*) AS n FROM replies WHERE received_at>=? AND received_at<?").bind(from,to).first(),
+    db.prepare("SELECT COUNT(*) AS n FROM replies WHERE received_at>=? AND received_at<? AND COALESCE(intent,'')<>'auto_reply'").bind(from,to).first(),
     db.prepare("SELECT COUNT(*) AS n FROM outreach WHERE bounced_at>=? AND bounced_at<?").bind(from,to).first(),
     db.prepare("SELECT COUNT(*) AS n FROM outreach WHERE auto_state='queued' AND send_at>=? AND send_at<?").bind(nextFrom,nextTo).first(),
     db.prepare("SELECT COUNT(*) AS n FROM touches WHERE state='queued' AND due_at>=? AND due_at<?").bind(nextFrom,nextTo).first(),
@@ -763,11 +763,16 @@ async function handleEvent(env, e, now) {
   const p = await db.prepare("SELECT id, name, domain FROM prospects WHERE id = ?").bind(match.prospectId).first();
   if (!p) return;
   const bareNo = !e.auto && formMatch && /^\s*no[.!]?\s*$/i.test(String(e.text || "").split(/\r?\n\s*\r?\n/)[0]);
-  const kind = bareNo ? "stop" : classifyReply({ subject: e.subject, text: e.text, auto: !!e.auto });
+  const heard = { subject: e.subject, text: e.text, auto: !!e.auto, headers: e.headers };
+  const kind = bareNo ? "stop" : classifyReply(heard);
   const snippet = String(e.text || "").replace(/\s+/g, " ").trim().slice(0, 300);
   const link = gmailLink(env, e.thread_id);
   if (kind === "auto") {
-    await db.prepare("INSERT INTO events (prospect_id, action, via, detail) VALUES (?, 'auto-reply', 'agent', ?)").bind(p.id, snippet.slice(0, 120)).run();
+    // An automatic reply isn't a reply: the prospect stays 'sent', so follow-ups go on as planned.
+    // A "we received your message" autoresponder also gets a light draft answer (replykit.js).
+    const autoKind = autoReplyKind(heard);
+    await db.prepare("INSERT INTO events (prospect_id, action, via, detail) VALUES (?, 'auto-reply', 'agent', ?)").bind(p.id, ((autoKind === "ack" ? "ack: " : "away: ") + snippet).slice(0, 120)).run();
+    if (autoKind === "ack") await recordAutoReply(env, p, e).catch((err) => console.error("prospector: recordAutoReply failed:", err && err.message));
     return;
   }
   if (kind === "stop" || kind === "angry") {

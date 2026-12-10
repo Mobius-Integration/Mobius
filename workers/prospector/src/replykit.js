@@ -213,19 +213,76 @@ export function composeDraft({ first, intent, partner = false, group = null, fin
 }
 
 // ---------------------------------------------------------------------------
+// Answering an autoresponder (2026-12-10)
+//
+// A "we received your message" autoresponder isn't a reply, but it's a fun opening: their robot wrote to
+// ours. The draft pokes fun at it, says what a smarter one does (sets aside the spam, answers the real
+// customer questions for their kind of business), and offers a free example. Out-of-office replies get
+// nothing (outbox-rules.js autoReplyKind). Like every draft, the founder reads it and taps Send himself.
+
+const CUSTOMER_QUESTIONS = [
+  [/yoga|pilates|barre|fitness|gym|dance|martial|boxing|crossfit|trainer|cycling/, "what to bring to a first class, which class to start with, or how to book"],
+  [/salon|barber|nail|spa|beauty|lash|brow|wax|massage|aesthetic|esthetic|tattoo/, "which service they need, how to rebook their usual, or what's open this week"],
+  [/dent|ortho|vet|optom|chiro|clinic|medical|therapy|doctor/, "whether you're taking new patients, how to move an appointment, or what to bring to a first visit"],
+  [/restaurant|cafe|bakery|bar\b|grill|pizza|food|cater/, "whether you take reservations, your holiday hours, or how catering works"],
+  [/law|legal|attorney|account|cpa|tax|insurance|bookkeep|financial/, "whether you handle their kind of case, what to bring to a first meeting, or how to set one up"],
+  [/home|hvac|roof|plumb|electric|landscap|lawn|paint|floor|contractor|handyman|pest|pool|clean|repair|garage|fence|concrete/, "whether you got their quote request, when someone can come out, or whether you cover their area"],
+];
+const DEFAULT_QUESTIONS = "your hours, how to book, or whether you have time this week";
+
+export function customerQuestions(r = {}) {
+  const key = [r.kind, r.category].filter(Boolean).join(" ").toLowerCase();
+  for (const [re, questions] of CUSTOMER_QUESTIONS) if (re.test(key)) return questions;
+  return DEFAULT_QUESTIONS;
+}
+
+export function autoReplyDraft({ first = null, name, kind, category } = {}) {
+  const who = displayName(name) || "your business";
+  return [
+    `Hi ${first || "there"},`,
+    "Your auto-reply met my auto-reply. Mine noticed yours was a robot and passed it to me, so hello from the human.",
+    `Yours lets people know their message got there. The kind I set up reads it first: it sets aside the spam (the SEO pitches, the "quick question about your website" emails) and answers real customers on the spot, like ${customerQuestions({ kind, category })}.`,
+    `Want a free example of what that would say for ${who}? If not, no worries, I'll let our robots keep chatting.`,
+    TEXT_SIGNATURE,
+  ].join("\n\n");
+}
+
+// ---------------------------------------------------------------------------
 // Keeping replies and making drafts
 
 // One reply from a person (outbox.js has already marked them replied). Returns { queued }: true when the
 // reply kit will draft an answer (their first reply), false when the founder should just be told.
 export async function recordReply(env, p, e) {
   const db = env.DB;
-  const prior = await db.prepare("SELECT COUNT(*) AS n FROM replies WHERE prospect_id = ?").bind(p.id).first();
+  const prior = await db.prepare("SELECT COUNT(*) AS n FROM replies WHERE prospect_id = ? AND COALESCE(intent, '') <> 'auto_reply'").bind(p.id).first();
   const first = !(prior && prior.n);
   const o = await db.prepare("SELECT id FROM outreach WHERE prospect_id = ? ORDER BY id DESC LIMIT 1").bind(p.id).first();
   const queued = first && !!e.thread_id && String(e.from || "").includes("@");
   const ins = await db.prepare(
     `INSERT OR IGNORE INTO replies (prospect_id, outreach_id, msg_id, thread_id, from_addr, from_name, subject, text, received_at, state)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    p.id, o ? o.id : null, String(e.id), e.thread_id || null, String(e.from || "").toLowerCase().slice(0, 254) || null,
+    e.from_name ? String(e.from_name).slice(0, 120) : null, e.subject ? String(e.subject).slice(0, 300) : null,
+    String(e.text || "").slice(0, 600), e.date || null, queued ? "new" : "skipped",
+  ).run();
+  return { queued: queued && !!(ins.meta && ins.meta.changes) };
+}
+
+// A "we received your message" autoresponder (outbox.js has NOT marked them replied: follow-ups go on).
+// Kept with intent 'auto_reply' so stats and the first-reply check can leave it out. Only the first one
+// from a prospect with no earlier reply of any kind gets a draft; later ones are kept as 'skipped'.
+export async function recordAutoReply(env, p, e) {
+  const db = env.DB;
+  const prior = await db.prepare("SELECT COUNT(*) AS n FROM replies WHERE prospect_id = ?").bind(p.id).first();
+  const o = await db.prepare("SELECT id, sent_via FROM outreach WHERE prospect_id = ? ORDER BY id DESC LIMIT 1").bind(p.id).first();
+  const from = String(e.from || "").toLowerCase();
+  // Nobody reads a no-reply mailbox, and a contact form's "we got your submission" isn't their inbox talking.
+  const answerable = from.includes("@") && !/^(no-?reply|do-?not-?reply|notifications?|mailer|bounces?|automated)\b/.test(from) && !(o && o.sent_via === "form");
+  const queued = !(prior && prior.n) && !!e.thread_id && answerable;
+  const ins = await db.prepare(
+    `INSERT OR IGNORE INTO replies (prospect_id, outreach_id, msg_id, thread_id, from_addr, from_name, subject, text, received_at, intent, state)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'auto_reply', ?)`,
   ).bind(
     p.id, o ? o.id : null, String(e.id), e.thread_id || null, String(e.from || "").toLowerCase().slice(0, 254) || null,
     e.from_name ? String(e.from_name).slice(0, 120) : null, e.subject ? String(e.subject).slice(0, 300) : null,
@@ -295,7 +352,7 @@ export async function processReplies(env, st, now = new Date(), deps = {}, limit
       after = r.id;
       const partner = r.track === "partner";
       const busywork = !partner && isBusywork(r.o_subject);
-      const intent = replyIntent(r.text);
+      const intent = r.intent === "auto_reply" ? "auto_reply" : replyIntent(r.text);
       const wantsIdeas = busywork && IDEAS_INTENTS.has(intent);
       let job = null;
       if (wantsIdeas) {
@@ -336,7 +393,7 @@ async function draftOne(env, cfg, r, deps, { intent, partner, busywork, ideas, s
   const answer = intent === "question" ? await (deps.answer || answerQuestion)(env, r, partner).catch(() => null) : null;
   // The write-up goes to a client who didn't say no (a recent one is reused).
   let w = null, attachment;
-  if (!partner && !busywork && intent !== "no") {
+  if (!partner && !busywork && intent !== "no" && intent !== "auto_reply") {
     const { createWriteup, recentWriteup, toBase64 } = await import("./writeup.js");
     w = (await recentWriteup(env, r.prospect_id).catch(() => null)) || (await (deps.createWriteup || createWriteup)(env, r.prospect_id, { via: "reply" }));
     if (w && w.ok && w.findings && w.findings.length && w.pdf) attachment = { name: w.filename, b64: toBase64(w.pdf) };
@@ -347,7 +404,9 @@ async function draftOne(env, cfg, r, deps, { intent, partner, busywork, ideas, s
   if (ideas) {
     try { saturdays = JSON.parse((await db.prepare("SELECT value FROM meta WHERE key = 'open_saturdays'").first() || {}).value || "[]"); } catch {}
   }
-  const body = composeDraft({ first: firstName(r.from_name), intent, partner, group: partner ? partnerGroup(r) : null, findings: attached ? w.findings : [], attached, answer, clean, busywork, name: r.name, ideas, hasBookingTool, saturdays });
+  const body = intent === "auto_reply"
+    ? autoReplyDraft({ first: firstName(r.from_name), name: r.name, kind: r.kind, category: r.category })
+    : composeDraft({ first: firstName(r.from_name), intent, partner, group: partner ? partnerGroup(r) : null, findings: attached ? w.findings : [], attached, answer, clean, busywork, name: r.name, ideas, hasBookingTool, saturdays });
   const payload = { threadId: r.thread_id, to: r.from_addr, body };
   if (attached) payload.attachment = attachment;
   const res = await (deps.callAgent || callAgent)(cfg, "draft", payload, { timeoutMs: 120000 });
@@ -371,6 +430,7 @@ const INTENT_LINES = {
   call: "They'd like to talk.",
   later: "Not right now, maybe later.",
   no: "They're not interested.",
+  auto_reply: "That was their auto-reply (a \"we received your message\" robot), not a person. It doesn't count as a reply, and follow-ups still go out as planned.",
   other: "",
 };
 
@@ -397,7 +457,7 @@ async function sendNote(env, subject, lines, buttons) {
 async function notifyDrafted(env, r, { intent, w, attached, clean, answer, res, body, busywork = false, ideas, source }) {
   const name = displayName(r.name);
   const draftLines = String(body || "").split(/\r?\n/).map(x => x.trim()).filter(Boolean).slice(0, 3).join(" ").slice(0, 300);
-  const lines = [`${name} replied:`, snippetOf(r) || "(no reply text)"];
+  const lines = [`${name} ${intent === "auto_reply" ? "sent an auto-reply" : "replied"}:`, snippetOf(r) || "(no reply text)"];
   if (busywork && IDEAS_INTENTS.has(intent)) {
     if (!res.existing) lines.push(ideas
       ? `The draft has their three ideas with prices (written by ${source}). Check the fit and the prices, then tap Send.`
@@ -420,14 +480,18 @@ async function notifyDrafted(env, r, { intent, w, attached, clean, answer, res, 
   if (w && w.ok && w.id) buttons.push([`${ORIGIN(env)}${await boardPath(env)}/writeup/${w.id}`, "Open the write-up (PDF)"]);
   buttons.push([await boardUrl(env), "Open your prospect board"]);
 
-  const subject = intent === "no" ? `${name} replied: not interested (a short thank-you is drafted)` : `${name} replied: your draft answer is waiting in Gmail`;
+  const subject = intent === "no" ? `${name} replied: not interested (a short thank-you is drafted)`
+    : intent === "auto_reply" ? `${name} sent an auto-reply: a witty draft is waiting in Gmail`
+    : `${name} replied: your draft answer is waiting in Gmail`;
   await sendNote(env, subject, lines, buttons);
 }
 
 async function notifyPlain(env, r, why) {
   const name = displayName(r.name);
-  const intent = INTENT_LINES[replyIntent(r.text)];
-  const lines = [`${name} replied:`, snippetOf(r) || "(no reply text)", ...(intent ? [intent] : []), why, "Answer from your Gmail. Follow-ups to them are cancelled."];
+  const auto = r.intent === "auto_reply";
+  const intent = INTENT_LINES[auto ? "auto_reply" : replyIntent(r.text)];
+  const lines = [`${name} ${auto ? "sent an auto-reply" : "replied"}:`, snippetOf(r) || "(no reply text)", ...(intent ? [intent] : []), why,
+    auto ? "No need to answer it; their follow-ups still go out as planned." : "Answer from your Gmail. Follow-ups to them are cancelled."];
   const buttons = [];
   if (r.thread_id) buttons.push([gmailThread(env, r.thread_id), "Open the conversation in Gmail", "primary"]);
   buttons.push([await boardUrl(env), "Open your prospect board"]);

@@ -301,13 +301,39 @@ function stripQuoted_(text) {
 }
 
 function isAuto_(m) {
-  if (/^\s*(automatic reply|auto[- ]?reply|autoreply|out of (the )?office|away from|vacation|undeliverable)/i.test(m.getSubject())) return true;
+  var subject = String(m.getSubject() || '').replace(/[\u2018\u2019]/g, "'");
+  if (/^\s*(automatic reply|auto[- ]?reply|autoreply|out of (the )?office|away from|vacation|undeliverable)/i.test(subject)) return true;
+  // "We received your message" autoresponders (the Worker's autoReplyKind in src/outbox-rules.js reads the same signs).
+  if (/^\s*(we('ve| have)? received your|thank(s| you) for (contacting|reaching out|your (message|e-?mail|inquiry))|(your )?(message|request|inquiry) (has been )?received)/i.test(subject)) return true;
+  if (autoHeaders_(m).auto) return true;
+  return ackSignals_(subject + '\n' + stripQuoted_(m.getPlainBody()).slice(0, 1500)) >= 2;
+}
+
+// The automatic-mail headers, read once per message: auto (Auto-Submitted, X-Autoreply, X-Autorespond,
+// Precedence: auto_reply) and the raw lines found, which the Worker weighs (Precedence: bulk is weak on its own).
+function autoHeaders_(m) {
   try {
-    var raw = m.getRawContent().slice(0, 6000);
-    return /^(auto-submitted:\s*auto-(replied|generated)|x-autoreply:|x-autorespond:|precedence:\s*auto_reply)/im.test(raw);
+    var raw = m.getRawContent();
+    var head = raw.slice(0, Math.max(0, raw.search(/\r?\n\r?\n/)) || 6000).slice(0, 8000);
+    var lines = head.match(/^(auto-submitted|x-autoreply|x-autorespond|precedence):[^\r\n]*/gim) || [];
+    var auto = lines.some(function (l) { return /^(auto-submitted:\s*auto-(replied|generated)|x-autoreply:|x-autorespond:|precedence:\s*auto_reply)/i.test(l); });
+    return { auto: auto, lines: lines.join('\n').slice(0, 400) };
   } catch (err) {
-    return false;
+    return { auto: false, lines: '' };
   }
+}
+
+function ackSignals_(t) {
+  t = String(t || '').replace(/[\u2018\u2019]/g, "'");
+  return [
+    /\b(we'?ve|we have|we) (received|got) your (message|e-?mail|inquiry|enquiry|request|note|submission)\b/i,
+    /\b(your|this) (message|e-?mail|inquiry|enquiry|request|submission) has been received\b/i,
+    /\bthank(s| you) for (contacting|reaching out|emailing|writing to|your (message|e-?mail|inquiry|enquiry))\b/i,
+    /\bthis is an? (automated|automatic|auto-generated) (response|reply|message|confirmation|e-?mail)\b/i,
+    /\b(do not|don'?t|please do not) reply to this (message|e-?mail)\b|\bthis (inbox|mailbox) is not monitored\b/i,
+    /\b(we|our team|someone|a member of our team|one of our team members)( will|'ll) (get back|respond|reply|be in touch|follow up|contact you|review (it|your))/i,
+    /\bplease allow (up to )?\d+ (business )?(hours|days)\b|\bwithin (24|48|72) (business )?hours\b/i
+  ].filter(function (re) { return re.test(t); }).length;
 }
 
 // A bounce notice's failed recipient and reason, or null if the text isn't a permanent failure.
@@ -363,7 +389,7 @@ function poll_(req) {
       var body = m.getPlainBody();
       var links = Array.from(new Set((body.match(/(?:^|[\s<("'\[])(?:https?:\/\/)?mobiusintegration\.com\/r\/[a-z2-9]{6}\b/gi) || [])
         .map(function (url) { return url.slice(-6).toLowerCase(); })));
-      events.push({ type: 'reply', id: id, thread_id: th.getId(), from: from, from_name: name_(m.getFrom()), subject: m.getSubject(), date: m.getDate().toISOString(), text: stripQuoted_(body).slice(0, 600), auto: isAuto_(m), form_code: links.length === 1 ? links[0] : null });
+      events.push({ type: 'reply', id: id, thread_id: th.getId(), from: from, from_name: name_(m.getFrom()), subject: m.getSubject(), date: m.getDate().toISOString(), text: stripQuoted_(body).slice(0, 600), auto: isAuto_(m), headers: autoHeaders_(m).lines, form_code: links.length === 1 ? links[0] : null });
     });
   });
   GmailApp.search('from:(mailer-daemon OR postmaster) newer_than:7d', 0, 30).forEach(function (th) {
