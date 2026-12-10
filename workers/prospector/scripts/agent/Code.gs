@@ -9,6 +9,14 @@
  *   draft  leave a reply DRAFT (never sent) in the thread where a prospect wrote back, optionally with
  *          a PDF attached (since 2026-11-24, src/replykit.js); the founder reads it and sends it himself
  *   ping   say who it runs as and how many it has sent today
+ *   recent READ-ONLY: recent threads with their messages' plain-text bodies, so Claude can read the
+ *          mailbox (since 2026-12-10, scripts/inbox-read.mjs). Its own secret, separate from the send
+ *          token: the SHA-256 of that secret goes in Script Properties as READ_TOKEN_SHA256 (Project
+ *          Settings > Script Properties), never in this file. It only searches and reads: it never
+ *          sends, drafts, labels, archives, marks read or deletes anything.
+ *
+ * The same file runs in every Mobius mailbox. In a mailbox that should only be readable, leave
+ * __TOKEN_SHA256__ below as it is: no token matches it, so send, poll and draft are refused there.
  *
  * Why a script in the mailbox, not an email service: Cloudflare's email service is transactional-only,
  * and sending from the real mailbox keeps every email in his Sent folder and every reply in his inbox.
@@ -30,6 +38,9 @@ var LABEL = 'Mobius outreach';
 var NOTICE = 'This is a marketing email from Mobius Integration';
 var TZ = 'America/New_York';
 var SENDER_NAME = 'Mario Barillas';
+var READ_MAX_THREADS = 100;   // `recent`: most threads per call
+var READ_MAX_MESSAGES = 300;  // `recent`: most messages per call, across all threads
+var READ_BODY_CHARS = 5000;   // `recent`: each message's body is cut to this many characters
 
 // Run this once from the editor (Run > authorize) to approve the permissions.
 function authorize() {
@@ -44,6 +55,12 @@ function doGet() {
 function doPost(e) {
   var req;
   try { req = JSON.parse(e.postData.contents); } catch (err) { return json_({ ok: false, error: 'bad request' }); }
+  if (!req || typeof req !== 'object') return json_({ ok: false, error: 'bad request' });
+  // Reading has its own secret and needs no lock (it changes nothing).
+  if (req.action === 'recent') {
+    if (!readAuthorized_(req.token)) return json_({ ok: false, error: 'unauthorized' });
+    try { return json_(recent_(req)); } catch (err) { return json_({ ok: false, error: String((err && err.message) || err) }); }
+  }
   if (!authorized_(req.token)) return json_({ ok: false, error: 'unauthorized' });
   var lock = LockService.getScriptLock();
   try { lock.waitLock(25000); } catch (err) { return json_({ ok: false, error: 'busy' }); }
@@ -401,4 +418,68 @@ function poll_(req) {
     });
   });
   return { ok: true, events: events, now: new Date().toISOString(), me: me };
+}
+
+// ---------------------------------------------------------------------------
+// recent: read-only access to this mailbox (2026-12-10)
+//
+// Request: { action: 'recent', token, since?, query?, max?, includeSpamTrash? }
+//   since   ISO date or time; only messages at or after it (default: the last 24 hours)
+//   query   an optional Gmail search, e.g. 'from:someone@example.com' or 'in:sent'
+//   max     threads to return, 1 to 100 (default 25), newest first
+// Spam and trash are left out unless includeSpamTrash is true.
+
+function readAuthorized_(token) {
+  var want = PropertiesService.getScriptProperties().getProperty('READ_TOKEN_SHA256');
+  if (!want || !/^[0-9a-f]{64}$/.test(want)) return false;
+  return typeof token === 'string' && token.length >= 32 && sha256Hex_(token) === want;
+}
+
+function recent_(req) {
+  var since = req.since ? new Date(req.since).getTime() : Date.now() - 24 * 3600 * 1000;
+  if (isNaN(since)) return { ok: false, error: 'bad since' };
+  var max = Math.floor(Number(req.max) || 25);
+  max = Math.max(1, Math.min(READ_MAX_THREADS, max));
+  var query = String(req.query || '').replace(/[\r\n]+/g, ' ').trim();
+  if (query.length > 500) return { ok: false, error: 'query too long' };
+  // Gmail's after: takes seconds; it can land up to a day early, so messages are filtered by date below too.
+  var q = (query ? '(' + query + ') ' : '') + 'after:' + Math.floor(since / 1000);
+  q += req.includeSpamTrash === true ? ' in:anywhere' : ' -in:spam -in:trash';
+  var threads = GmailApp.search(q, 0, max);
+  var out = [];
+  var total = 0;
+  var capped = false;
+  for (var i = 0; i < threads.length && !capped; i++) {
+    var th = threads[i];
+    var labels = th.getLabels().map(function (l) { return l.getName(); });
+    if (th.isInInbox()) labels.unshift('INBOX');
+    if (th.isUnread()) labels.push('UNREAD');
+    if (th.hasStarredMessages()) labels.push('STARRED');
+    if (th.isImportant()) labels.push('IMPORTANT');
+    var messages = [];
+    var msgs = th.getMessages();
+    for (var j = 0; j < msgs.length; j++) {
+      var m = msgs[j];
+      if (m.getDate().getTime() < since) continue;
+      if (req.includeSpamTrash !== true && m.isInTrash()) continue;
+      if (total >= READ_MAX_MESSAGES) { capped = true; break; }
+      total++;
+      var body = String(m.getPlainBody() || '');
+      messages.push({
+        id: m.getId(),
+        from: m.getFrom(),
+        to: m.getTo(),
+        cc: m.getCc(),
+        date: m.getDate().toISOString(),
+        subject: m.getSubject(),
+        unread: m.isUnread(),
+        snippet: body.replace(/\s+/g, ' ').trim().slice(0, 200),
+        body: body.slice(0, READ_BODY_CHARS),
+        truncated: body.length > READ_BODY_CHARS,
+      });
+    }
+    if (!messages.length) continue;
+    out.push({ thread_id: th.getId(), subject: th.getFirstMessageSubject(), last_date: th.getLastMessageDate().toISOString(), labels: labels, messages: messages });
+  }
+  return { ok: true, me: me_(), now: new Date().toISOString(), query: q, threads: out, more: threads.length >= max || capped };
 }
