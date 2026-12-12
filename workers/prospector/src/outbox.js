@@ -770,23 +770,36 @@ export async function trashLoggedBounces(env, st, items = [], now = new Date()) 
   return res;
 }
 
-// One time: bounce notices already in the inbox whose bounce the database already holds. Done once the
-// agent has listed them (meta.bounce_backfill); delete that key to run it again.
+// One time per BACKFILL_VERSION: bounce notices still in the inbox. One whose bounce the database already
+// holds is trashed; one the agent couldn't read before (v2, 2026-12-12: "Message blocked", "Message not
+// delivered") for an email we sent before it is logged now, like a fresh bounce (suppressed, follow-ups
+// cancelled, board note, a policy refusal pauses), then trashed. Done once the agent has listed them
+// (meta.bounce_backfill); delete that key to run it again.
+const BACKFILL_VERSION = 2;
+
 export async function backfillBounceTrash(env, st, items, now = new Date()) {
-  if (st.bounce_backfill) return null;
+  if (parseJson(st.bounce_backfill, {}).v >= BACKFILL_VERSION) return null;
   const db = env.DB;
   const res = await callAgent(agentCfg(st), "list_bounces", { days: 90 }).catch((err) => ({ ok: false, error: err && err.message }));
   if (!res || !res.ok || !Array.isArray(res.bounces)) return null; // an older agent: try again next poll
-  let matched = 0;
-  for (const b of res.bounces) {
+  let matched = 0, logged = 0;
+  for (const b of res.bounces.slice().reverse()) { // oldest first: the first final notice logs, later ones are only trashed
     const to = String((b && b.to) || "").toLowerCase();
     if (!b || !b.id || !to.includes("@")) continue;
-    const hit = await db.prepare("SELECT 1 AS y FROM outreach WHERE lower(COALESCE(sent_to, contact_email)) = ? AND bounced_at IS NOT NULL LIMIT 1").bind(to).first();
-    if (!hit) continue;
+    const row = await db.prepare("SELECT bounced_at, sent_at FROM outreach WHERE lower(COALESCE(sent_to, contact_email)) = ? ORDER BY id DESC LIMIT 1").bind(to).first();
+    if (!row) continue;
+    if (!row.bounced_at) {
+      const when = Date.parse(b.date || "");
+      if (!row.sent_at || !(when >= Date.parse(String(row.sent_at).replace(" ", "T") + "Z"))) continue; // older than our email
+      const e = { type: "bounce", id: b.id, to, reason: b.reason || "" };
+      try { await handleEvent(env, e, now); } catch (err) { console.error("prospector: backfill bounce failed:", err && err.message); }
+      if (!e.logged) continue;
+      logged++;
+    }
     items.push({ id: b.id, to });
     matched++;
   }
-  const record = { at: now.toISOString(), found: res.bounces.length, matched };
+  const record = { v: BACKFILL_VERSION, at: now.toISOString(), found: res.bounces.length, matched, logged };
   await metaSet(db, "bounce_backfill", JSON.stringify(record));
   st.bounce_backfill = JSON.stringify(record);
   return record;
@@ -871,8 +884,9 @@ async function handleEvent(env, e, now) {
 // True when a bounce reason says the receiving server refused us (spam block or policy), not that the
 // address is wrong. Enhanced code 5.7.x is the standard "security or policy" class; 5.1.x is a bad address.
 // Addresses and host names are dropped first, so "spam" or "policy" inside one doesn't count.
-// TODO: the agent (scripts/agent/Code.gs parseBounce_) skips notices that only say "blocked", and cuts the
-// reason short, so some refusals still arrive as ordinary bounces or not at all. Spam-button complaints
+// The agent (Code.gs parseBounce_) reports "Message blocked" notices since 2026-12-12; their reason is the
+// remote server's line, so a recipient-level refusal (Exchange's "550 5.4.1 Recipient address rejected:
+// Access denied") stays an ordinary bounce and only a 5.7.x or spam/policy wording pauses. Spam-button complaints
 // aren't reported to us at all; an angry reply is the only complaint we can see, and it pauses (above).
 export function isPolicyBounce(reason) {
   const t = String(reason || "").replace(/\S+@\S+/g, " ").replace(/\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b/gi, " ");

@@ -364,7 +364,9 @@ function ackSignals_(t) {
 function parseBounce_(text, me) {
   var t = String(text || '');
   if (/(will (keep )?(retry|trying)|temporary problem|delivery incomplete|delayed)/i.test(t)) return null;
-  if (!/(wasn'?t delivered|was not delivered|couldn'?t be delivered|could not be delivered|delivery (has )?failed|delivery to the following recipients? failed|failed permanently|undeliverable|address not found|user unknown|mailbox unavailable|no such user|5\.1\.1)/i.test(t)) return null;
+  // "Message blocked" / "Message not delivered" (Gmail's wording, 2026-12-12) and a DSN's "Action: failed"
+  // (the final report after any retries) are permanent too; a "will retry" notice says "Action: delayed".
+  if (!/(wasn'?t delivered|was not delivered|couldn'?t be delivered|could not be delivered|message not delivered|message blocked|has been blocked|delivery (has )?failed|delivery to the following recipients? failed|failed permanently|undeliverable|address not found|user unknown|mailbox unavailable|no such user|5\.1\.1|^\s*Action:\s*failed\b)/im.test(t)) return null;
   var m = /Final-Recipient:\s*rfc822;\s*([^\s<>]+@[^\s<>]+)/i.exec(t)
     || /wasn'?t delivered to\s+<?([^\s<>]+@[^\s<>]+)>?/i.exec(t)
     || /delivery to the following recipients? failed[^\n]*\n+\s*<?([^\s<>]+@[^\s<>]+)>?/i.exec(t)
@@ -372,7 +374,7 @@ function parseBounce_(text, me) {
   if (!m) return null;
   var to = m[1].replace(/[.,;:)]+$/, '').toLowerCase();
   if (to === me) return null;
-  var why = /(because[^\n.]{0,160}|The response from the remote server was:\s*\n?[^\n]{0,160}|Diagnostic-Code:[^\n]{0,160})/i.exec(t);
+  var why = /(because[^\n.]{0,160}|The response (from the remote server )?was:\s*\n?\s*[^\n]{0,160}|Diagnostic-Code:[^\n]{0,160})/i.exec(t);
   return { to: to, reason: (why ? why[0] : '').replace(/\s+/g, ' ').trim().slice(0, 200) };
 }
 
@@ -489,7 +491,7 @@ function listBounces_(req) {
     th.getMessages().forEach(function (m) {
       if (out.length >= 200 || m.isInTrash() || !m.isInInbox() || !bounceFrom_(m, me)) return;
       var b = parseBounce_(m.getPlainBody(), me);
-      if (b) out.push({ id: m.getId(), to: b.to, date: m.getDate().toISOString(), thread_id: th.getId() });
+      if (b) out.push({ id: m.getId(), to: b.to, reason: b.reason, date: m.getDate().toISOString(), thread_id: th.getId() });
     });
   });
   return { ok: true, bounces: out };

@@ -6,7 +6,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import vm from "node:vm";
-import { metaSet, outboxTick } from "../src/outbox.js";
+import { isPolicyBounce, metaSet, outboxTick } from "../src/outbox.js";
 
 const TOKEN = "t".repeat(48);
 const READ = "r".repeat(48);
@@ -243,7 +243,7 @@ test("ids wait when the agent can't trash yet (older script) and go on the next 
   await tick(f, "2026-12-12T15:15:00Z");
   assert.deepEqual(trashCalls(calls).at(-1), [{ id: "a3", to: "owner@smokers.test" }]);
   assert.deepEqual(meta(f, "bounce_trash_pending"), []);
-  assert.deepEqual(meta(f, "bounce_backfill"), { at: "2026-12-12T15:15:00.000Z", found: 0, matched: 0 });
+  assert.deepEqual(meta(f, "bounce_backfill"), { v: 2, at: "2026-12-12T15:15:00.000Z", found: 0, matched: 0, logged: 0 });
 });
 
 test("the one-time backfill trashes inbox bounces already logged, once", async (t) => {
@@ -260,8 +260,8 @@ test("the one-time backfill trashes inbox bounces already logged, once", async (
     if (p.action === "trash_bounces") return { ok: true, results: p.bounces.map((b) => ({ id: b.id, status: "trashed" })) };
   });
   await tick(f);
-  assert.deepEqual(trashCalls(calls), [[{ id: "a3", to: "owner@smokers.test" }, { id: "b3", to: "info@allure.test" }]]);
-  assert.deepEqual(meta(f, "bounce_backfill"), { at: "2026-12-12T15:00:00.000Z", found: 4, matched: 2 });
+  assert.deepEqual(trashCalls(calls), [[{ id: "b3", to: "info@allure.test" }, { id: "a3", to: "owner@smokers.test" }]]);
+  assert.deepEqual(meta(f, "bounce_backfill"), { v: 2, at: "2026-12-12T15:00:00.000Z", found: 4, matched: 2, logged: 0 });
   await tick(f, "2026-12-12T15:15:00Z");
   assert.equal(calls.filter((c) => c.action === "list_bounces").length, 1);
 });
@@ -286,4 +286,95 @@ test("end to end: the Worker and the real Code.gs trash the logged bounce and ke
   assert.equal(st.refused, 0);
   assert.deepEqual(meta(f, "bounce_trash_pending"), []);
   assert.ok(calls.some((c) => c.action === "list_bounces"));
+});
+
+// ---------------------------------------------------------------------------
+// The reader learns "Message blocked" and "Message not delivered" (2026-12-12)
+
+const BLOCKED = `** Message blocked **
+
+Your message to info@jburns.test has been blocked. See technical details below for more information.
+
+The response from the remote server was:
+550 5.4.1 Recipient address rejected: Access denied. For more information see https://aka.ms/EXOSmtpErrors [PH2PEPF00048919.namprd05.prod.outlook.com]
+
+Final-Recipient: rfc822; info@jburns.test
+Action: failed
+Status: 5.4.1
+Diagnostic-Code: smtp; 550 5.4.1 Recipient address rejected: Access denied.`;
+const NOT_DELIVERED = `** Message not delivered **
+
+There was a problem delivering your message to media@dev.larson.test. See the technical details below.
+
+The response was:
+
+The recipient server did not accept our requests to connect. For more information, go to https://support.google.com/mail/answer/7720.
+[dev.larson.test 104.21.2.178: timed out]
+
+Final-Recipient: rfc822; media@dev.larson.test
+Action: failed
+Status: 4.4.1
+Diagnostic-Code: smtp; The recipient server did not accept our requests to connect.`;
+const RETRY_DSN = `** Delivery incomplete **
+
+There was a temporary problem delivering your message to media@dev.larson.test. Gmail will retry for 46 more hours.
+
+Final-Recipient: rfc822; media@dev.larson.test
+Action: delayed
+Status: 4.4.1`;
+
+const readerBox = () => mailbox([
+  ["j", [
+    { id: "j1", from: `Mario Barillas <${ME}>`, date: "2026-12-11T14:30:55Z", body: "Hi there" },
+    { id: "j2", from: DAEMON, date: "2026-12-11T14:30:57Z", body: BLOCKED },
+  ]],
+  ["l", [
+    { id: "l1", from: `Mario Barillas <${ME}>`, date: "2026-12-01T14:45:42Z", body: "Hi there" },
+    { id: "l2", from: DAEMON, date: "2026-12-02T15:43:36Z", body: RETRY_DSN },
+    { id: "l3", from: DAEMON, date: "2026-12-04T15:05:46Z", body: NOT_DELIVERED },
+    { id: "l4", from: `Mario Barillas <${ME}>`, date: "2026-12-07T14:30:42Z", body: "Following up" },
+    { id: "l5", from: DAEMON, date: "2026-12-08T16:17:19Z", body: RETRY_DSN },
+    { id: "l6", from: DAEMON, date: "2026-12-10T19:41:53Z", body: NOT_DELIVERED },
+  ]],
+]);
+
+test("the reader reads 'Message blocked' and 'Message not delivered' as bounces, not retry notices", () => {
+  const box = readerBox();
+  const res = agent(box).post({ action: "list_bounces", token: TOKEN });
+  assert.deepEqual(res.bounces.map((b) => [b.id, b.to]), [["j2", "info@jburns.test"], ["l3", "media@dev.larson.test"], ["l6", "media@dev.larson.test"]]);
+  const reason = (id) => res.bounces.find((b) => b.id === id).reason;
+  assert.match(reason("j2"), /550 5\.4\.1 Recipient address rejected: Access denied/);
+  assert.match(reason("l3"), /did not accept our requests to connect/);
+  // A recipient-level refusal isn't a policy block: it doesn't pause sending. A real 5.7.x block still does.
+  assert.equal(isPolicyBounce(reason("j2")), false);
+  assert.equal(isPolicyBounce(reason("l3")), false);
+  assert.equal(isPolicyBounce("The response from the remote server was: 550 5.7.1 Message blocked as spam"), true);
+});
+
+test("backfill v2 logs the bounces the reader missed, cancels follow-ups, trashes them, and doesn't pause", async (t) => {
+  const f = fixture(t);
+  f.addSent("jburns", "info@jburns.test");
+  const larson = f.addSent("larson", "media@dev.larson.test");
+  f.sqlite.prepare("UPDATE outreach SET sent_at = '2026-12-01 14:45:00' WHERE id = ?").run(larson);
+  const pid = f.row("SELECT prospect_id FROM outreach WHERE id = ?", larson).prospect_id;
+  f.sqlite.prepare("INSERT INTO touches (outreach_id, prospect_id, n, due_at, state) VALUES (?, ?, 2, '2026-12-14 14:30:00', 'queued')").run(larson, pid);
+  const stale = f.addSent("stale", "old@stale.test"); // emailed after its bounce: the old bounce isn't ours to log
+  f.sqlite.prepare("UPDATE outreach SET sent_at = '2026-12-12 10:00:00' WHERE id = ?").run(stale);
+  await metaSet(f.env.DB, "bounce_backfill", JSON.stringify({ at: "2026-12-12T14:00:00.000Z", found: 7, matched: 7 })); // v1 ran already
+  const box = readerBox();
+  box.threads.push(...mailbox([["s", [{ id: "s1", from: DAEMON, date: "2026-12-05T10:00:00Z", body: BOUNCE("old@stale.test") }]]]).threads);
+  Object.assign(box.byId, Object.fromEntries(box.threads.at(-1).msgs.map((m) => [m.id, m])));
+  box.threads.at(-1).msgs[0].moveToTrash = () => { throw new Error("s1 trashed"); };
+  const { post } = agent(box);
+  fakeAgent(t, (p) => (p.action === "poll" ? { ok: true, events: [] } : post({ ...p, token: TOKEN })));
+  await tick(f);
+  assert.ok(f.row("SELECT bounced_at FROM outreach WHERE id = ?", larson).bounced_at);
+  assert.ok(f.row("SELECT bounced_at FROM outreach WHERE sent_to = 'info@jburns.test'").bounced_at);
+  assert.equal(f.row("SELECT bounced_at FROM outreach WHERE id = ?", stale).bounced_at, null);
+  assert.equal(f.row("SELECT state FROM touches WHERE outreach_id = ?", larson).state, "cancelled");
+  for (const a of ["info@jburns.test", "media@dev.larson.test"]) assert.ok(f.row("SELECT 1 FROM suppression WHERE value = ?", a), a);
+  assert.equal(f.row("SELECT value FROM meta WHERE key = 'auto_paused'"), undefined, "a recipient-level block doesn't pause sending");
+  assert.deepEqual(box.trashed.sort(), ["j2", "l2", "l3", "l5", "l6"]);
+  for (const id of ["j1", "l1", "l4"]) assert.equal(box.byId[id].isInTrash(), false, id);
+  assert.deepEqual(meta(f, "bounce_backfill"), { v: 2, at: "2026-12-12T15:00:00.000Z", found: 4, matched: 3, logged: 2 });
 });
