@@ -65,7 +65,7 @@ export function linkedBody(body, code) {
 // ---------------------------------------------------------------------------
 // State (kept in the meta table)
 
-const META_KEYS = ["agent_url", "agent_token", "auto_paused", "auto_pause_reason", "auto_first_send", "agent_cursor", "agent_status", "seen_msgs", "auto_day_block", "agent_errors", "auto_resumed_at", "auto_slow_until", "auto_slow_at"];
+const META_KEYS = ["agent_url", "agent_token", "auto_paused", "auto_pause_reason", "auto_first_send", "agent_cursor", "agent_status", "seen_msgs", "auto_day_block", "agent_errors", "auto_resumed_at", "auto_slow_until", "auto_slow_at", "bounce_trash_pending", "bounce_trash_status", "bounce_backfill"];
 
 export async function metaSet(db, key, value) {
   if (value == null) await db.prepare("DELETE FROM meta WHERE key = ?").bind(key).run();
@@ -708,14 +708,88 @@ async function pollEvents(env, st, now) {
   if (!res || !res.ok) throw new Error((res && res.error) || "the agent didn't answer the poll");
   const seen = new Set(parseJson(st.seen_msgs, []));
   const fresh = (res.events || []).filter((e) => e && e.id && !seen.has(e.id));
+  const logged = [];
   for (const e of fresh) {
     try { await handleEvent(env, e, now); } catch (err) { console.error("prospector: event failed:", err && err.message); }
+    // Only a bounce whose database write went through (handleEvent sets `logged`) may leave the inbox.
+    if (e.type === "bounce" && e.logged) logged.push({ id: e.id, to: String(e.to).toLowerCase() });
     seen.add(e.id);
   }
   await metaSet(db, "seen_msgs", JSON.stringify([...seen].slice(-300)));
   await metaSet(db, "agent_cursor", res.now || now.toISOString());
   await metaSet(db, "agent_status", JSON.stringify({ ok: true, at: now.toISOString(), me: res.me || null, events: fresh.length }));
+  try {
+    await backfillBounceTrash(env, st, logged, now);
+    await trashLoggedBounces(env, st, logged, now);
+  } catch (err) {
+    console.error("prospector: bounce trash failed:", err && err.message);
+  }
   await checkBounceRate(env, now);
+}
+
+// ---------------------------------------------------------------------------
+// Logged bounce notices leave the founder's inbox (2026-12-12)
+//
+// Once a bounce is written to the database (suppression, outreach.bounced_at, the event), the agent moves
+// that one notice to Trash (Code.gs trash_bounces: it re-checks each message is a real bounce for that
+// address, never touches the thread or the sent email, and Trash keeps it 30 days). Bounces for an address
+// we never emailed aren't logged on the board, so they stay in the inbox for the founder. Ids wait in
+// meta.bounce_trash_pending until the agent answers for them, so a failed call is tried again next poll.
+
+const TRASH_PENDING_MAX = 100;
+
+export async function trashLoggedBounces(env, st, items = [], now = new Date()) {
+  const db = env.DB;
+  const pending = new Map();
+  for (const b of [...parseJson(st.bounce_trash_pending, []), ...items]) {
+    if (b && b.id && b.to) pending.set(b.id, { id: String(b.id), to: String(b.to).toLowerCase() });
+  }
+  if (!pending.size) return null;
+  const batch = [...pending.values()].slice(-TRASH_PENDING_MAX);
+  const save = (left) => metaSet(db, "bounce_trash_pending", JSON.stringify(left)).then(() => { st.bounce_trash_pending = JSON.stringify(left); });
+  let res;
+  try {
+    res = await callAgent(agentCfg(st), "trash_bounces", { bounces: batch.slice(0, 50) });
+  } catch (err) {
+    res = { ok: false, error: String((err && err.message) || err) };
+  }
+  if (!res || !res.ok || !Array.isArray(res.results)) {
+    await save(batch);
+    await metaSet(db, "bounce_trash_status", JSON.stringify({ ok: false, at: now.toISOString(), error: (res && res.error) || "no answer", waiting: batch.length }));
+    return res;
+  }
+  const answered = new Set(res.results.map((r) => r && r.id).filter(Boolean));
+  const left = batch.filter((b) => !answered.has(b.id));
+  await save(left);
+  const count = (status) => res.results.filter((r) => r && r.status === status).length;
+  const prev = parseJson(st.bounce_trash_status, {});
+  await metaSet(db, "bounce_trash_status", JSON.stringify({
+    ok: true, at: now.toISOString(), trashed: count("trashed"), notices: res.notices || 0, refused: count("refused"),
+    total: (prev.total || 0) + count("trashed"), waiting: left.length,
+  }));
+  return res;
+}
+
+// One time: bounce notices already in the inbox whose bounce the database already holds. Done once the
+// agent has listed them (meta.bounce_backfill); delete that key to run it again.
+export async function backfillBounceTrash(env, st, items, now = new Date()) {
+  if (st.bounce_backfill) return null;
+  const db = env.DB;
+  const res = await callAgent(agentCfg(st), "list_bounces", { days: 90 }).catch((err) => ({ ok: false, error: err && err.message }));
+  if (!res || !res.ok || !Array.isArray(res.bounces)) return null; // an older agent: try again next poll
+  let matched = 0;
+  for (const b of res.bounces) {
+    const to = String((b && b.to) || "").toLowerCase();
+    if (!b || !b.id || !to.includes("@")) continue;
+    const hit = await db.prepare("SELECT 1 AS y FROM outreach WHERE lower(COALESCE(sent_to, contact_email)) = ? AND bounced_at IS NOT NULL LIMIT 1").bind(to).first();
+    if (!hit) continue;
+    items.push({ id: b.id, to });
+    matched++;
+  }
+  const record = { at: now.toISOString(), found: res.bounces.length, matched };
+  await metaSet(db, "bounce_backfill", JSON.stringify(record));
+  st.bounce_backfill = JSON.stringify(record);
+  return record;
 }
 
 const gmailLink = (env, threadId) => (threadId ? `https://mail.google.com/mail/?authuser=${encodeURIComponent(env.FOUNDER_FROM || "")}#all/${encodeURIComponent(threadId)}` : null);
@@ -745,6 +819,7 @@ async function handleEvent(env, e, now) {
       db.prepare("UPDATE touches SET state = 'cancelled', note = 'bounced' WHERE outreach_id = ? AND state = 'queued'").bind(row.oid),
       db.prepare("INSERT INTO events (prospect_id, action, via, detail) VALUES (?, 'bounce', 'agent', ?)").bind(row.pid, String(e.reason || "").slice(0, 200)),
     ]);
+    e.logged = true; // written: the notice may now be trashed from the mailbox (trashLoggedBounces)
     if (isPolicyBounce(e.reason)) {
       await pauseAuto(env, `The mail server for ${row.name} refused our email as blocked or against its policy.`);
       await notify(env, `Auto-send paused: ${row.name}'s mail server refused our email`, ["Their mail server said our email was blocked or against its policy. That's a problem with how our mail is seen, not a wrong address.", "This one needs you: auto-send stays paused until you've looked. Resume it from the board when you're ready."]);

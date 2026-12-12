@@ -9,6 +9,11 @@
  *   draft  leave a reply DRAFT (never sent) in the thread where a prospect wrote back, optionally with
  *          a PDF attached (since 2026-11-24, src/replykit.js); the founder reads it and sends it himself
  *   ping   say who it runs as and how many it has sent today
+ *   trash_bounces  move bounce notices the Worker has already logged to Trash (since 2026-12-12): only
+ *          the listed messages, each re-checked here as a real bounce for the address the Worker named,
+ *          never the thread (it holds the founder's sent email) and never a permanent delete (Trash
+ *          keeps them 30 days). Earlier "will retry" notices for the same address in that thread go too.
+ *   list_bounces   READ: bounce notices still in the inbox, so the Worker can match them to its log
  *   recent READ-ONLY: recent threads with their messages' plain-text bodies, so Claude can read the
  *          mailbox (since 2026-12-10, scripts/inbox-read.mjs). Its own secret, separate from the send
  *          token: the SHA-256 of that secret goes in Script Properties as READ_TOKEN_SHA256 (Project
@@ -69,6 +74,8 @@ function doPost(e) {
     if (req.action === 'send') return json_(send_(req));
     if (req.action === 'poll') return json_(poll_(req));
     if (req.action === 'draft') return json_(draft_(req));
+    if (req.action === 'trash_bounces') return json_(trashBounces_(req));
+    if (req.action === 'list_bounces') return json_(listBounces_(req));
     return json_({ ok: false, error: 'unknown action' });
   } catch (err) {
     return json_({ ok: false, error: String((err && err.message) || err) });
@@ -418,6 +425,74 @@ function poll_(req) {
     });
   });
   return { ok: true, events: events, now: new Date().toISOString(), me: me };
+}
+
+// ---------------------------------------------------------------------------
+// trash_bounces / list_bounces: clear logged bounce notices out of the inbox (2026-12-12)
+//
+// trash_bounces { bounces: [{ id, to }] }: the Worker sends these only after it has written each bounce
+// to its database. Each message is checked again here, whatever the caller says: it must come from a
+// mail server's bounce address (mailer-daemon@ or postmaster@), not from this mailbox, and read as a
+// permanent failure for exactly that recipient. Only then is that one message moved to Trash
+// (GmailMessage.moveToTrash: recoverable for 30 days). The thread is never touched, so the founder's
+// sent email stays. A "will retry" notice for the same recipient, earlier in that thread, is trashed with
+// it, since the final bounce settles it; a "will retry" notice on its own is never trashed.
+
+var TRASH_MAX = 50;
+var TEMP_BOUNCE = /(will (keep )?(retry|trying)|temporary problem|delivery incomplete|delayed)/i;
+
+// From a mail server's bounce address (Gmail's "Mail Delivery Subsystem" is mailer-daemon@googlemail.com).
+// The display name alone doesn't count: anyone can call themselves "Mail Delivery Subsystem".
+function bounceFrom_(m, me) {
+  var a = addr_(m.getFrom());
+  return !!a && a !== me && isBounceSender_(a);
+}
+
+function trashBounces_(req) {
+  var me = me_();
+  var list = Array.isArray(req.bounces) ? req.bounces.slice(0, TRASH_MAX) : [];
+  var results = [];
+  var trashed = 0, notices = 0;
+  list.forEach(function (b) {
+    var id = String((b && b.id) || '');
+    var to = String((b && b.to) || '').trim().toLowerCase();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || !/^[^\s@<>]+@[^\s@<>]+$/.test(to)) { results.push({ id: id, status: 'refused', why: 'bad id or address' }); return; }
+    var m;
+    try { m = GmailApp.getMessageById(id); } catch (err) { m = null; }
+    if (!m) { results.push({ id: id, status: 'missing' }); return; }
+    if (m.isInTrash()) { results.push({ id: id, status: 'already' }); return; }
+    if (!bounceFrom_(m, me)) { results.push({ id: id, status: 'refused', why: 'not from a mail server' }); return; }
+    var body = m.getPlainBody();
+    var parsed = parseBounce_(body, me);
+    if (!parsed) { results.push({ id: id, status: 'refused', why: 'not a permanent bounce' }); return; }
+    if (parsed.to !== to) { results.push({ id: id, status: 'refused', why: 'different recipient' }); return; }
+    m.moveToTrash();
+    trashed++;
+    // Earlier "will retry" notices for the same recipient in this thread are settled by this bounce.
+    var when = m.getDate().getTime();
+    m.getThread().getMessages().forEach(function (o) {
+      if (o.getId() === id || o.isInTrash() || o.getDate().getTime() > when || !bounceFrom_(o, me)) return;
+      var t = o.getPlainBody();
+      if (TEMP_BOUNCE.test(t) && t.toLowerCase().indexOf(to) !== -1) { o.moveToTrash(); notices++; }
+    });
+    results.push({ id: id, status: 'trashed' });
+  });
+  return { ok: true, results: results, trashed: trashed, notices: notices };
+}
+
+// list_bounces { days? }: permanent bounce notices still in the inbox (read only), newest first.
+function listBounces_(req) {
+  var me = me_();
+  var days = Math.max(1, Math.min(90, Math.floor(Number(req.days) || 60)));
+  var out = [];
+  GmailApp.search('in:inbox from:(mailer-daemon OR postmaster) newer_than:' + days + 'd', 0, 100).forEach(function (th) {
+    th.getMessages().forEach(function (m) {
+      if (out.length >= 200 || m.isInTrash() || !m.isInInbox() || !bounceFrom_(m, me)) return;
+      var b = parseBounce_(m.getPlainBody(), me);
+      if (b) out.push({ id: m.getId(), to: b.to, date: m.getDate().toISOString(), thread_id: th.getId() });
+    });
+  });
+  return { ok: true, bounces: out };
 }
 
 // ---------------------------------------------------------------------------

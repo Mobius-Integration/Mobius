@@ -64,7 +64,7 @@ test("a bounce pattern slows the day down instead of pausing", async (t) => {
   assert.notEqual(res.skipped, "paused");
   assert.equal(row("SELECT value FROM meta WHERE key = 'auto_paused'"), undefined);
   assert.equal(row("SELECT value FROM meta WHERE key = 'auto_slow_until'").value, "2026-11-30");
-  assert.deepEqual(actions, ["poll"]);
+  assert.deepEqual(actions, ["poll", "list_bounces", "trash_bounces"]); // the four logged bounces then leave the inbox
   assert.equal(row("SELECT auto_state FROM outreach WHERE id = ?", oid).auto_state, "queued");
 });
 

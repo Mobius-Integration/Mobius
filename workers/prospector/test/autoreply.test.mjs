@@ -207,7 +207,7 @@ test("the follow-up to an autoresponder's prospect is still picked up when due",
   };
   // Thursday 11:00 Eastern, inside the sending window.
   const res = await outboxTick(env, { now: new Date("2026-12-10T16:00:00Z") });
-  assert.deepEqual(calls.map((c) => c.action), ["poll", "draft", "send"], JSON.stringify(res));
+  assert.deepEqual(calls.map((c) => c.action), ["poll", "list_bounces", "draft", "send"], JSON.stringify(res));
   const send = calls.find((c) => c.action === "send");
   assert.equal(send.kind, "followup");
   assert.equal(send.threadId, "thread-y");
